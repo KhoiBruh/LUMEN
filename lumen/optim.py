@@ -6,7 +6,7 @@ import torch.nn as nn
 
 # Name fragments that always go to AdamW, even if 2D.
 ADAMW_KEYWORDS = (
-	"embed", "lm_head", "router", "gate", "pkm", "step_emb", "bos",
+	"embed", "lm_head", "router", "gate", "pkm", "static_memory", "step_emb", "bos",
 	"decay", "strength", "pool_query", "fast_init", "loop_film", "loop_scale"
 )
 
@@ -198,9 +198,17 @@ class SparseRowRMS(torch.optim.Optimizer):
 		return loss
 
 
-def _is_sparse_pkm_param(model: nn.Module, name: str) -> bool:
+def is_sparse_static_param(model: nn.Module, name: str) -> bool:
+	"""True for the sparse slot table of either PKM or Engram static memory."""
 	sm = getattr(getattr(model, "core", None), "static_memory", None)
-	return sm is not None and sm.sparse and name.endswith("static_memory.pkm_values.weight")
+	if sm is None or not getattr(sm, "sparse", False):
+		return False
+	if getattr(sm, "is_engram", False):
+		return name.endswith("static_memory.embedding.weight")
+	return name.endswith("static_memory.pkm_values.weight")
+
+
+_is_sparse_pkm_param = is_sparse_static_param
 
 
 def split_params(model: nn.Module):
@@ -223,7 +231,7 @@ def split_params_detailed(model: nn.Module):
 	for name, p in model.named_parameters():
 		if not p.requires_grad:
 			continue
-		if _is_sparse_pkm_param(model, name):
+		if is_sparse_static_param(model, name):
 			sparse_pkm.append((name, p))
 		elif "static_memory." in name:
 			adamw_pkm.append((name, p))
@@ -235,7 +243,7 @@ def split_params_detailed(model: nn.Module):
 
 
 def clip_dense_grad_norm_(model: nn.Module, max_norm: float) -> torch.Tensor:
-	"""Clip grad norm over dense parameters only (sparse PKM rows clip per-row inside SparseRowRMS)."""
+	"""Clip grad norm over dense parameters only (sparse static rows clip per-row inside SparseRowRMS)."""
 	dense_params = [p for p in model.parameters() if p.grad is not None and not p.grad.is_sparse]
 	if not dense_params:
 		return torch.tensor(0.0)
@@ -264,8 +272,10 @@ def build_optimizers(
 	if adamw_base:
 		adamw_groups.append({"params": [p for _, p in adamw_base], "lr": learn_rate})
 	if adamw_pkm:
-		pkm_val_dense = [p for n, p in adamw_pkm if "pkm_values" in n]
-		pkm_key_dense = [p for n, p in adamw_pkm if "pkm_values" not in n]
+		# Dense static-memory value tables (non-sparse fallback) share the high value-LR group.
+		is_value_table = lambda n: ("pkm_values" in n) or n.endswith("static_memory.embedding.weight")
+		pkm_val_dense = [p for n, p in adamw_pkm if is_value_table(n)]
+		pkm_key_dense = [p for n, p in adamw_pkm if not is_value_table(n)]
 		if pkm_key_dense:
 			adamw_groups.append({"params": pkm_key_dense, "lr": learn_rate * pkm_key_lr_mult})
 		if pkm_val_dense:

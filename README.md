@@ -29,7 +29,7 @@ A foundation to build optimized LMs (Language Models)
 `bytes → ByteEncoder (local causal attn, window 256) → EntropyPatcher (frozen 32 B-window byte LM, threshold 2.5 bits, avg ≈3.4 B/patch) → LoopedCore (3 shared layers × 6 loops, monotonic MoR + loop-0 ContextMemory) → ByteDecoder (4 layers: MultiSlotLocalCross @1, FastWeightCrossRead + global byte attention @2) → next-byte logits + MultiByteHead (K=5 MTP drafts)`
 
 ### 0.3 Differences from the original spec
-- **Static Memory (PKM)** is optional and placed *post-core* (`use_static_memory`); the v6.x reference configs do **not** use it (only the v5.3 configs do).
+- **Static Memory (PKM or Engram)** is optional and placed *post-core* (`use_static_memory`, `static_memory_type = "pkm" | "engram"`; default `"pkm"` preserves the legacy PKM path). Engram is a DeepSeek-style hashed N-gram lookup over byte-hashed patch pseudo-tokens with context-aware gating and a causal depthwise short conv; it is tokenizer-free and only replaces the PKM slot (ContextMemory/DeltaNet and decoder fast weights are untouched). The v6.x baseline configs do **not** use static memory.
 - **Contextual Memory** runs at loop 0 inside the core; the decoder additionally reads a fast-weight state (`FastWeightCrossRead`).
 - **Decoder** is hybrid local:global (`dec_global_layer`) instead of purely local, and carries an MTP head that reuses the byte embedding / LM head.
 - **Entropy patcher** uses a separately trained *local-window* (32 B) byte LM so repeated strings always get identical boundaries.
@@ -45,6 +45,8 @@ A foundation to build optimized LMs (Language Models)
 | `lumen_40m_fast_1a.toml` / `1b.toml` | v6.1 (2-stage) | 39.81M | 1.55× faster 2-stage pretrain (2600 + 1400 steps) |
 | `lumen_50m.toml` / `baseline_50m.toml` | **v6.1** / dense | 50.33M / 49.90M | Matched 50M suite, 5000 steps |
 | `lumen_50m_hybrid.toml` | v6 | 50.25M | v6 hybrid without MTP (reference run in reports) |
+| `lumen_40m_pkm_v1_fix.toml` | v6.3 | 39.97M + 16.36M PKM | `SpacePatcher` + Ouro + sparse PKM comparison |
+| `lumen_40m_engram_space.toml` | **v6.3** | 40.17M + 16.32M Engram | `SpacePatcher` + Ouro + DeepSeek-style Engram static memory |
 | `lumen_50m_pkm.toml`, `lumen_250m_fast_*.toml` | v5.3 (legacy) | — | PKM / chatbot pipeline, no v6 features |
 | `nano.toml`, `baseline_nano_matched.toml` | early stages | ~3M | Smoke tests |
 
@@ -52,6 +54,7 @@ A foundation to build optimized LMs (Language Models)
 python -m lumen.train configs/entropy_lm_local.toml   # 1. frozen entropy LM
 python -m lumen.train configs/baseline_40m.toml       # 2. dense baseline
 python -m lumen.train configs/lumen_40m.toml          # 3. LUMEN v6.1
+python -m lumen.train configs/lumen_40m_engram_space.toml  # optional Engram static memory A/B
 pytest                                                # causality / shape / cache tests
 ```
 

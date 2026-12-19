@@ -12,6 +12,7 @@ from .modules.common import Block, KVCache, RMSNorm, RotaryEmbedding, chunk_caus
 from .modules.core import CoreCache, LoopedCore
 from .modules.decoder import ByteDecoder
 from .modules.encoder import ByteEncoder
+from .modules.engram import compute_fixed_chunk_tokens, compute_patch_tokens, patch_token_from_bytes
 from .modules.patching import EntropyPatcher, EntropyPatcherCache, build_patcher
 
 
@@ -43,6 +44,7 @@ class LumenCache:
 		self.byte_pos: int = 0
 		self.completed_patches: int = 0
 		self.patch_buf: list[torch.Tensor] = []
+		self.patch_x_buf: list[torch.Tensor] = []
 
 	def reset(self):
 		for c in self.enc_kv:
@@ -59,6 +61,7 @@ class LumenCache:
 		self.byte_pos = 0
 		self.completed_patches = 0
 		self.patch_buf.clear()
+		self.patch_x_buf.clear()
 
 	def snapshot(self) -> tuple:
 		return (
@@ -73,13 +76,14 @@ class LumenCache:
 			self.byte_pos,
 			self.completed_patches,
 			list(self.patch_buf),
+			list(self.patch_x_buf),
 		)
 
 	def restore(self, snap: tuple) -> None:
 		(
 			enc_lens, dec_lens, core_snap, ent_snap,
 			cur_slot_kv, fast_mem_state, n_concepts,
-			bos_initialized, byte_pos, completed_patches, patch_buf
+			bos_initialized, byte_pos, completed_patches, patch_buf, patch_x_buf
 		) = snap
 		for c, ln in zip(self.enc_kv, enc_lens):
 			c.length = ln
@@ -95,6 +99,7 @@ class LumenCache:
 		self.byte_pos = byte_pos
 		self.completed_patches = completed_patches
 		self.patch_buf = list(patch_buf)
+		self.patch_x_buf = list(patch_x_buf)
 
 
 class LumenModel(nn.Module):
@@ -165,11 +170,25 @@ class LumenModel(nn.Module):
 			return
 
 		if policy == "sft_freeze_pkm":
+			sm = self.core.static_memory
+
+			def _is_static_slot_name(name: str) -> bool:
+				if sm is None:
+					return False
+				if getattr(sm, "is_engram", False):
+					# Freeze sparse table + learned key projection; keep gate/query/value/conv trainable.
+					return (
+						name.endswith("static_memory.embedding.weight")
+						or "static_memory.key_proj." in name
+						or "static_memory.key_norm." in name
+					)
+				return "static_memory.pkm_" in name
+
 			for name, p in self.named_parameters():
 				if _is_frozen_ent(name):
 					p.requires_grad_(False)
-				elif "static_memory.pkm_" in name:
-					# Freeze PKM values & keys to prevent catastrophic forgetting; keep PKM gate trainable!
+				elif _is_static_slot_name(name):
+					# Freeze static memory values/keys to prevent catastrophic forgetting; keep gates trainable!
 					p.requires_grad_(False)
 				else:
 					p.requires_grad_(True)
@@ -178,6 +197,25 @@ class LumenModel(nn.Module):
 
 		raise ValueError(f"Unknown freeze_policy {policy!r}")
 
+	def _engram_active(self) -> bool:
+		sm = self.core.static_memory
+		return sm is not None and getattr(sm, "requires_tokens", False) and not self.core.bypass_pkm
+
+	def _compute_patch_tokens(self, x: torch.Tensor, patch_ids: torch.Tensor) -> torch.Tensor | None:
+		"""Hash each patch's raw bytes -> Engram pseudo-token IDs [B, C] (None unless Engram active)."""
+		if not self._engram_active():
+			return None
+		sm = self.core.static_memory
+		if patch_ids.ndim == 1:
+			C = self.patcher.num_patches(x.shape[1])
+		elif self.cfg.entropy_max_concepts > 0:
+			C = min(x.shape[1], int(self.cfg.entropy_max_concepts))
+		else:
+			C = int(patch_ids.max().item()) + 1
+		return compute_patch_tokens(
+			x, patch_ids, C, sm.max_patch_size, lowercase=sm.lowercase
+		)
+
 	def forward(
 		self, x: torch.Tensor, return_aux: bool = False,
 		mtp_targets: torch.Tensor | None = None,
@@ -185,6 +223,7 @@ class LumenModel(nn.Module):
 	):
 		"""x [B,T] -> logits [B,T,256] (logits[:, t] predicts x[:, t+1])."""
 		patch_ids, avail = self.patcher.patch_ids_and_avail(x)
+		tokens = self._compute_patch_tokens(x, patch_ids)
 		if self.kfill_no_grad_encoder and self.training:
 			with torch.no_grad():
 				h_bytes, h0 = self.encoder(x, self.patcher, patch_ids=patch_ids)
@@ -203,9 +242,9 @@ class LumenModel(nn.Module):
 		)
 		if return_aux or want_mtp or want_ouro_aux:
 			if want_ouro_aux:
-				h, aux, h_rand = self.core(h0, return_aux=True, return_rand_state=True)
+				h, aux, h_rand = self.core(h0, return_aux=True, return_rand_state=True, tokens=tokens)
 			else:
-				h, aux = self.core(h0, return_aux=True)
+				h, aux = self.core(h0, return_aux=True, tokens=tokens)
 				h_rand = None
 			if want_ouro_aux and h_rand is not None:
 				rand_logits = self.decoder(h_bytes, h_rand, avail)
@@ -222,7 +261,7 @@ class LumenModel(nn.Module):
 				aux = mtp_term if aux is None else (aux + mtp_term)
 				return logits, aux
 			return self.decoder(h_bytes, h, avail), aux
-		h = self.core(h0)
+		h = self.core(h0, tokens=tokens)
 		return self.decoder(h_bytes, h, avail)
 
 	@torch.no_grad()
@@ -236,9 +275,17 @@ class LumenModel(nn.Module):
 	def init_cache(self) -> LumenCache:
 		return LumenCache(self)
 
-	def _close_buffered_patch(self, cache: LumenCache) -> torch.Tensor:
+	def _close_buffered_patch(self, cache: LumenCache, return_tokens: bool = False):
 		patch_h = cache.patch_buf[0] if len(cache.patch_buf) == 1 else torch.cat(cache.patch_buf, dim=1)
 		cache.patch_buf.clear()
+		if return_tokens:
+			sm = self.core.static_memory
+			patch_x = cache.patch_x_buf[0] if len(cache.patch_x_buf) == 1 else torch.cat(cache.patch_x_buf, dim=1)
+			cache.patch_x_buf.clear()
+			h0 = self.encoder.pool_patch(patch_h)
+			tok = patch_token_from_bytes(patch_x, sm.max_patch_size, sm.lowercase).unsqueeze(1)
+			return h0, tok
+		cache.patch_x_buf.clear()
 		return self.encoder.pool_patch(patch_h)
 
 	def _push_concepts_to_decoder(self, concepts: torch.Tensor, cache: LumenCache) -> tuple[torch.Tensor, torch.Tensor] | None:
@@ -304,15 +351,21 @@ class LumenModel(nn.Module):
 		prev_fast_state = cache.fast_mem_state
 		new_slots = None
 		new_concepts = None
+		need_tokens = self._engram_active()
+		sm = self.core.static_memory if need_tokens else None
 
 		if cache.ent_cache is None:
 			P = self.cfg.patch_size
 			if L == 1:
 				avail_0 = (pos + 1) // P
 				cache.patch_buf.append(h_bytes)
+				cache.patch_x_buf.append(x)
 				if avail_0 > n_done:
-					h0 = self._close_buffered_patch(cache)
-					c = self.core.forward_cached(h0, cache.core_cache)
+					if need_tokens:
+						h0, tok = self._close_buffered_patch(cache, return_tokens=True)
+					else:
+						h0, tok = self._close_buffered_patch(cache), None
+					c = self.core.forward_cached(h0, cache.core_cache, tokens=tok)
 					new_slots = self._push_concepts_to_decoder(c, cache)
 					new_concepts = c
 					cache.completed_patches = avail_0
@@ -322,14 +375,22 @@ class LumenModel(nn.Module):
 				a_end = (pos + L) // P
 				if a_end == n_done:
 					cache.patch_buf.append(h_bytes)
+					cache.patch_x_buf.append(x)
 				else:
 					completed_h0s: list[torch.Tensor] = []
+					completed_tokens: list[torch.Tensor] = []
 					split_open = a_end * P - pos
 					if cache.patch_buf:
 						first_end = (n_done + 1) * P - pos
 						patch_h = torch.cat(cache.patch_buf + [h_bytes[:, :first_end]], dim=1)
 						cache.patch_buf.clear()
 						completed_h0s.append(self.encoder.pool_patch(patch_h))
+						if need_tokens:
+							patch_x = torch.cat(cache.patch_x_buf + [x[:, :first_end]], dim=1)
+							completed_tokens.append(
+								patch_token_from_bytes(patch_x, sm.max_patch_size, sm.lowercase).unsqueeze(1)
+							)
+						cache.patch_x_buf.clear()
 						n_done += 1
 						rem_start = first_end
 					else:
@@ -338,13 +399,24 @@ class LumenModel(nn.Module):
 					n_full = a_end - n_done
 					if n_full > 0:
 						completed_h0s.append(self.encoder.pool_fixed_patches(h_bytes[:, rem_start:split_open], P))
+						if need_tokens:
+							completed_tokens.append(
+								compute_fixed_chunk_tokens(
+									x[:, rem_start:split_open], P, sm.max_patch_size, lowercase=sm.lowercase
+								)
+							)
 						n_done = a_end
 
 					if split_open < L:
 						cache.patch_buf = [h_bytes[:, split_open:]]
+						cache.patch_x_buf = [x[:, split_open:]]
 
 					h0_new = completed_h0s[0] if len(completed_h0s) == 1 else torch.cat(completed_h0s, dim=1)
-					c_new = self.core.forward_cached(h0_new, cache.core_cache)
+					tokens_new = (
+						(completed_tokens[0] if len(completed_tokens) == 1 else torch.cat(completed_tokens, dim=1))
+						if need_tokens else None
+					)
+					c_new = self.core.forward_cached(h0_new, cache.core_cache, tokens=tokens_new)
 					new_slots = self._push_concepts_to_decoder(c_new, cache)
 					new_concepts = c_new
 					cache.completed_patches = a_end
@@ -356,9 +428,13 @@ class LumenModel(nn.Module):
 			if L == 1:
 				avail_0 = avail_list[0]
 				cache.patch_buf.append(h_bytes)
+				cache.patch_x_buf.append(x)
 				if avail_0 > n_done:
-					h0 = self._close_buffered_patch(cache)
-					c = self.core.forward_cached(h0, cache.core_cache)
+					if need_tokens:
+						h0, tok = self._close_buffered_patch(cache, return_tokens=True)
+					else:
+						h0, tok = self._close_buffered_patch(cache), None
+					c = self.core.forward_cached(h0, cache.core_cache, tokens=tok)
 					new_slots = self._push_concepts_to_decoder(c, cache)
 					new_concepts = c
 					cache.completed_patches = avail_0
@@ -368,8 +444,10 @@ class LumenModel(nn.Module):
 				a_end = avail_list[-1]
 				if a_end == n_done:
 					cache.patch_buf.append(h_bytes)
+					cache.patch_x_buf.append(x)
 				else:
 					completed_h0s = []
+					completed_tokens = []
 					split_open = L
 					while split_open > 0 and pid_list[split_open - 1] == a_end:
 						split_open -= 1
@@ -381,6 +459,12 @@ class LumenModel(nn.Module):
 						patch_h = torch.cat(cache.patch_buf + [h_bytes[:, :first_end]], dim=1)
 						cache.patch_buf.clear()
 						completed_h0s.append(self.encoder.pool_patch(patch_h))
+						if need_tokens:
+							patch_x = torch.cat(cache.patch_x_buf + [x[:, :first_end]], dim=1)
+							completed_tokens.append(
+								patch_token_from_bytes(patch_x, sm.max_patch_size, sm.lowercase).unsqueeze(1)
+							)
+						cache.patch_x_buf.clear()
 						n_done += 1
 						rem_start = first_end
 					else:
@@ -395,13 +479,25 @@ class LumenModel(nn.Module):
 						completed_h0s.append(
 							self.encoder.pool_variable_patches(h_bytes[:, rem_start:split_open], rel_pids, n_mid)
 						)
+						if need_tokens:
+							completed_tokens.append(
+								compute_patch_tokens(
+									x[:, rem_start:split_open], rel_pids, n_mid,
+									sm.max_patch_size, lowercase=sm.lowercase
+								)
+							)
 						n_done = a_end
 
 					if split_open < L:
 						cache.patch_buf = [h_bytes[:, split_open:]]
+						cache.patch_x_buf = [x[:, split_open:]]
 
 					h0_new = completed_h0s[0] if len(completed_h0s) == 1 else torch.cat(completed_h0s, dim=1)
-					c_new = self.core.forward_cached(h0_new, cache.core_cache)
+					tokens_new = (
+						(completed_tokens[0] if len(completed_tokens) == 1 else torch.cat(completed_tokens, dim=1))
+						if need_tokens else None
+					)
+					c_new = self.core.forward_cached(h0_new, cache.core_cache, tokens=tokens_new)
 					new_slots = self._push_concepts_to_decoder(c_new, cache)
 					new_concepts = c_new
 					cache.completed_patches = a_end
@@ -568,6 +664,7 @@ def count_params(model: nn.Module, include_frozen: bool = False) -> int:
 
 
 def count_pkm_params(model: nn.Module) -> int:
+	"""Total static-memory (PKM or Engram) parameters."""
 	sm = getattr(getattr(model, "core", None), "static_memory", None)
 	if sm is None:
 		return 0
@@ -575,18 +672,20 @@ def count_pkm_params(model: nn.Module) -> int:
 
 
 def count_active_params(model: nn.Module) -> int:
-	"""Total model params excluding sparse PKM value table (and frozen entropy LM)."""
+	"""Total model params excluding sparse static-memory table (and frozen entropy LM)."""
 	total = count_params(model, include_frozen=True)
 	sm = getattr(getattr(model, "core", None), "static_memory", None)
 	if sm is None:
 		return total
+	if getattr(sm, "is_engram", False):
+		return total - sm.embedding.weight.numel()
 	return total - sm.pkm_values.weight.numel()
 
 
 def flops_per_byte(model: nn.Module) -> float:
 	"""Approximate training FLOPs per byte (6 * active params, loops counted R times).
 
-	Excludes sparse PKM value table (only top-k slots are touched per concept).
+	Excludes sparse static-memory tables (only touched slots are read per concept).
 	Ignores attention-score FLOPs; good enough for matched-compute comparison.
 	"""
 	cfg = model.cfg
@@ -594,13 +693,24 @@ def flops_per_byte(model: nn.Module) -> float:
 		enc = sum(p.numel() for p in model.encoder.parameters())
 		dec = sum(p.numel() for p in model.decoder.parameters())
 		sm = model.core.static_memory
+		avg_p = max(cfg.patch_size, 1)
+		if sm is not None and getattr(sm, "is_engram", False):
+			sm_params = sum(p.numel() for p in sm.parameters())
+			sparse_val = sm.embedding.weight.numel()
+			static_dense = sm_params - sparse_val
+			loop_core = sum(p.numel() for p in model.core.parameters()) - sm_params
+			engram_active = 0
+			if not model.core.bypass_pkm:
+				engram_active = sm.active_params_estimate()
+			core = (loop_core * model.core.active_loops + static_dense + engram_active) / avg_p
+			return 6 * (enc + dec + core)
+
 		pkm_val = sm.pkm_values.weight.numel() if sm is not None else 0
 		core_dense = sum(p.numel() for p in model.core.parameters()) - pkm_val
 		# PKM compute per concept: 2 * n_subkeys * (dh/2) * h + topk * dh * h
 		pkm_active = 0
 		if sm is not None and not model.core.bypass_pkm:
 			pkm_active = sm.h * (sm.n * sm.dh + sm.topk * sm.dh)
-		avg_p = max(cfg.patch_size, 1)
 		core = (core_dense * model.core.active_loops + pkm_active) / avg_p
 		return 6 * (enc + dec + core)
 

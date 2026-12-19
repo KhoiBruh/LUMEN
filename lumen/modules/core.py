@@ -1,4 +1,4 @@
-"""Residual looped latent reasoning core with loop-0 ContextMemory, monotonic MoR, and post-core Sparse PKM."""
+"""Residual looped latent reasoning core with loop-0 ContextMemory, monotonic MoR, and post-core static memory (PKM or Engram)."""
 from __future__ import annotations
 
 import torch
@@ -7,6 +7,7 @@ import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
 from .common import Block, KVCache, RMSNorm, RotaryEmbedding, chunk_causal_mask, sliding_causal_mask
+from .engram import EngramMemory
 from .stubs import ContextMemory, HaltingRouter, StaticMemory
 
 
@@ -21,6 +22,8 @@ class CoreCache:
 		self.concept_pos: int = 0
 		self.ctx_state: torch.Tensor | None = None
 		self.ctx_buf: torch.Tensor | None = None
+		self.engram_hist: torch.Tensor | None = None
+		self.engram_conv_buf: torch.Tensor | None = None
 
 	def reset(self):
 		self.concept_pos = 0
@@ -29,6 +32,8 @@ class CoreCache:
 				c.reset()
 		self.ctx_state = None
 		self.ctx_buf = None
+		self.engram_hist = None
+		self.engram_conv_buf = None
 
 	def snapshot(self) -> tuple:
 		return (
@@ -36,16 +41,20 @@ class CoreCache:
 			self.concept_pos,
 			self.ctx_state.clone() if self.ctx_state is not None else None,
 			self.ctx_buf.clone() if self.ctx_buf is not None else None,
+			self.engram_hist.clone() if self.engram_hist is not None else None,
+			self.engram_conv_buf.clone() if self.engram_conv_buf is not None else None,
 		)
 
 	def restore(self, snap: tuple) -> None:
-		kv_lens, concept_pos, ctx_state, ctx_buf = snap
+		kv_lens, concept_pos, ctx_state, ctx_buf, engram_hist, engram_conv_buf = snap
 		for loop_kv, lens in zip(self.kv, kv_lens):
 			for c, ln in zip(loop_kv, lens):
 				c.length = ln
 		self.concept_pos = concept_pos
 		self.ctx_state = ctx_state
 		self.ctx_buf = ctx_buf
+		self.engram_hist = engram_hist
+		self.engram_conv_buf = engram_conv_buf
 
 
 class LoopedCore(nn.Module):
@@ -78,7 +87,15 @@ class LoopedCore(nn.Module):
 			raise ValueError(f"Unknown router_mode: {self.router_mode!r}")
 		self.in_norm = RMSNorm(d)
 		self.out_norm = RMSNorm(d)
-		self.static_memory = StaticMemory(cfg) if cfg.use_static_memory else None
+		self.static_memory = None
+		if cfg.use_static_memory:
+			sm_type = str(getattr(cfg, "static_memory_type", "pkm"))
+			if sm_type == "pkm":
+				self.static_memory = StaticMemory(cfg)
+			elif sm_type == "engram":
+				self.static_memory = EngramMemory(cfg)
+			else:
+				raise ValueError(f"Unknown static_memory_type: {sm_type!r}")
 		self.context_memory = ContextMemory(cfg) if cfg.use_context_memory else None
 		self.router = HaltingRouter(cfg) if cfg.use_router else None
 		self.active_loops = cfg.active_loops if getattr(cfg, "active_loops", 0) > 0 else cfg.n_loops
@@ -96,6 +113,23 @@ class LoopedCore(nn.Module):
 			z = layer(z, mask=mask, is_causal=(mask is None), film=None if films is None else films[li])
 		return z
 
+	def _block_frozen_kv(
+		self, z, mask, loop_idx: int, active_mask: torch.Tensor,
+		kv_prev: list[tuple[torch.Tensor, torch.Tensor]] | None
+	):
+		"""Hard-exit block pass: exited concepts reuse last-active-loop K/V per layer."""
+		films = self.loop_film[loop_idx] if self.loop_film is not None else None
+		kv_new = []
+		for li, layer in enumerate(self.layers):
+			prev = None if kv_prev is None else kv_prev[li]
+			z, kv = layer(
+				z, mask=mask, is_causal=(mask is None),
+				film=None if films is None else films[li],
+				kv_frozen=prev, active_mask=active_mask, return_kv=True,
+			)
+			kv_new.append(kv)
+		return z, kv_new
+
 	def _loop_step(
 		self, h, h0, step_e, mask, use_ctx: bool, use_router: bool,
 		surv: torch.Tensor | None, is_first_loop: bool, loop_idx: int = 0
@@ -110,7 +144,10 @@ class LoopedCore(nn.Module):
 			return h + w.unsqueeze(-1).to(h.dtype) * delta, w
 		return h + delta
 
-	def forward(self, h0: torch.Tensor, return_aux: bool = False, return_rand_state: bool = False):
+	def forward(
+		self, h0: torch.Tensor, return_aux: bool = False, return_rand_state: bool = False,
+		tokens: torch.Tensor | None = None,
+	):
 		h = h0
 		mask = (
 			sliding_causal_mask(h0.shape[1], self.core_window, h0.device)
@@ -135,6 +172,7 @@ class LoopedCore(nn.Module):
 		want_pkm_aux = return_aux and sm is not None and sm.balance_weight > 0.0
 		no_grad_cut = self.kfill_no_grad_before if self.training else 0
 		use_res_router = (rt is not None) and (not is_act)
+		kv_states = None
 
 		for r in range(self.active_loops):
 			use_ctx = cm is not None and (r == 0)
@@ -178,7 +216,10 @@ class LoopedCore(nn.Module):
 					p = rt(z)
 					active = active & (p >= rt.threshold)
 				ps.append(active.float())
-				h_blk = self._block(z, mask, loop_idx=r)
+				if is_act:
+					h_blk, kv_states = self._block_frozen_kv(z, mask, r, active, kv_states)
+				else:
+					h_blk = self._block(z, mask, loop_idx=r)
 				delta = h_blk - z
 				h = torch.where(active.unsqueeze(-1), h + delta, h)
 				if is_act:
@@ -244,7 +285,9 @@ class LoopedCore(nn.Module):
 			h = h.detach()
 		out = self.out_norm(h)
 		if sm is not None:
-			if want_pkm_aux:
+			if getattr(sm, "requires_tokens", False):
+				out = sm(out, tokens)
+			elif want_pkm_aux:
 				out, pkm_aux = sm(out, return_aux=True)
 			else:
 				out = sm(out)
@@ -309,17 +352,27 @@ class LoopedCore(nn.Module):
 
 	def _block_cached(
 		self, z: torch.Tensor, loop_kv: list[KVCache], pos_offset: int,
-		window: int, mask: torch.Tensor | None, loop_idx: int = 0
+		window: int, mask: torch.Tensor | None, loop_idx: int = 0,
+		active_mask: torch.Tensor | None = None,
+		frozen_loop_kv: list[KVCache] | None = None
 	) -> torch.Tensor:
 		films = self.loop_film[loop_idx] if self.loop_film is not None else None
+		L = z.shape[1]
 		for li, (layer, kv) in enumerate(zip(self.layers, loop_kv)):
+			kv_frozen = None
+			if frozen_loop_kv is not None and active_mask is not None:
+				fk, fv = frozen_loop_kv[li].view(pos_offset, pos_offset + L)
+				kv_frozen = (fk, fv)
 			z = layer.forward_cached(
 				z, kv, pos_offset, window=window, mask=mask,
-				film=None if films is None else films[li]
+				film=None if films is None else films[li],
+				kv_frozen=kv_frozen, active_mask=active_mask,
 			)
 		return z
 
-	def forward_cached(self, h0: torch.Tensor, cache: CoreCache) -> torch.Tensor:
+	def forward_cached(
+		self, h0: torch.Tensor, cache: CoreCache, tokens: torch.Tensor | None = None
+	) -> torch.Tensor:
 		"""Incremental reasoning core: h0 [B, K, d_core] -> concepts [B, K, d_core]."""
 		_, K, _ = h0.shape
 		pos = cache.concept_pos
@@ -361,7 +414,16 @@ class LoopedCore(nn.Module):
 				active = active & (rt(z) >= rt.threshold)
 
 			loops_executed += 1
-			h_blk = self._block_cached(z, cache.kv[r], pos, window, mask, loop_idx=r)
+			frozen_loop_kv = None
+			active_mask = None
+			if hard_exit and is_act and r > 0:
+				# Mixed active/exited chunks: exited concepts keep previous-loop K/V.
+				active_mask = active
+				frozen_loop_kv = cache.kv[r - 1]
+			h_blk = self._block_cached(
+				z, cache.kv[r], pos, window, mask, loop_idx=r,
+				active_mask=active_mask, frozen_loop_kv=frozen_loop_kv,
+			)
 			delta = h_blk - z
 
 			if hard_exit:
@@ -396,7 +458,10 @@ class LoopedCore(nn.Module):
 
 		out = self.out_norm(h)
 		if sm is not None:
-			out = sm(out)
+			if getattr(sm, "requires_tokens", False):
+				out = sm.forward_cached(out, tokens, cache)
+			else:
+				out = sm(out)
 
 		cache.concept_pos = pos + K
 		return out

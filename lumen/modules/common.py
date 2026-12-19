@@ -118,7 +118,9 @@ class Attention(nn.Module):
 
 	def forward(
 		self, x, ctx=None, mask=None, is_causal=False, block_mask=None,
-		kv_cache=None, pos_offset: int = 0, return_kv: bool = False
+		kv_cache=None, pos_offset: int = 0, return_kv: bool = False,
+		kv_frozen: tuple[torch.Tensor, torch.Tensor] | None = None,
+		active_mask: torch.Tensor | None = None
 	):
 		ctx = x if ctx is None else ctx
 		q = self._split(self.q(x))
@@ -129,6 +131,15 @@ class Attention(nn.Module):
 		if self.rope is not None:
 			q = self.rope(q, offset=pos_offset)
 			k = self.rope(k, offset=pos_offset)
+
+		# Early-exit hard router: exited concepts keep the K/V computed on their
+		# last active loop (matches incremental compute-skip), while still being
+		# visible as keys/values to later active concepts.
+		if kv_frozen is not None and active_mask is not None:
+			fk, fv = kv_frozen
+			m = active_mask.to(torch.bool)[:, None, :, None]
+			k = torch.where(m, k, fk)
+			v = torch.where(m, v, fv)
 
 		if kv_cache is not None:
 			k_prev, v_prev = kv_cache
@@ -150,7 +161,9 @@ class Attention(nn.Module):
 
 	def forward_cached(
 		self, x: torch.Tensor, cache: KVCache, pos_offset: int,
-		window: int = 0, mask: torch.Tensor | None = None
+		window: int = 0, mask: torch.Tensor | None = None,
+		kv_frozen: tuple[torch.Tensor, torch.Tensor] | None = None,
+		active_mask: torch.Tensor | None = None
 	) -> torch.Tensor:
 		B, L, _ = x.shape
 		q = self._split(self.q(x))
@@ -161,6 +174,12 @@ class Attention(nn.Module):
 		if self.rope is not None:
 			q = self.rope(q, offset=pos_offset)
 			k = self.rope(k, offset=pos_offset)
+
+		if kv_frozen is not None and active_mask is not None:
+			fk, fv = kv_frozen
+			m = active_mask.to(torch.bool)[:, None, :, None]
+			k = torch.where(m, k, fk)
+			v = torch.where(m, v, fv)
 
 		cache.update(k, v)
 		end = cache.length
@@ -216,25 +235,46 @@ class Block(nn.Module):
 		self.norm2 = RMSNorm(dim)
 		self.ffn = SwiGLU(dim, ffn_mult)
 
-	def forward(self, x, mask=None, is_causal=False, block_mask=None, film: torch.Tensor | None = None):
+	def forward(
+		self, x, mask=None, is_causal=False, block_mask=None, film: torch.Tensor | None = None,
+		kv_frozen: tuple[torch.Tensor, torch.Tensor] | None = None,
+		active_mask: torch.Tensor | None = None, return_kv: bool = False
+	):
+		attn_kw = dict(
+			mask=mask, is_causal=is_causal, block_mask=block_mask,
+			kv_frozen=kv_frozen, active_mask=active_mask, return_kv=return_kv,
+		)
 		if film is not None:
 			s1, b1, g1, s2, b2, g2 = film.to(x.dtype).unbind(0)
-			x = x + g1 * self.attn(self.norm1(x) * (1.0 + s1) + b1, mask=mask, is_causal=is_causal, block_mask=block_mask)
-			return x + g2 * self.ffn(self.norm2(x) * (1.0 + s2) + b2)
-		x = x + self.attn(self.norm1(x), mask=mask, is_causal=is_causal, block_mask=block_mask)
-		return x + self.ffn(self.norm2(x))
+			a = self.attn(self.norm1(x) * (1.0 + s1) + b1, **attn_kw)
+			if return_kv:
+				a, kv = a
+			x = x + g1 * a
+			x = x + g2 * self.ffn(self.norm2(x) * (1.0 + s2) + b2)
+			return (x, kv) if return_kv else x
+		a = self.attn(self.norm1(x), **attn_kw)
+		if return_kv:
+			a, kv = a
+		x = x + a
+		x = x + self.ffn(self.norm2(x))
+		return (x, kv) if return_kv else x
 
 	def forward_cached(
 		self, x: torch.Tensor, self_cache: KVCache, pos_offset: int,
-		window: int = 0, mask: torch.Tensor | None = None, film: torch.Tensor | None = None
+		window: int = 0, mask: torch.Tensor | None = None, film: torch.Tensor | None = None,
+		kv_frozen: tuple[torch.Tensor, torch.Tensor] | None = None,
+		active_mask: torch.Tensor | None = None
 	) -> torch.Tensor:
+		attn_kw = dict(
+			window=window, mask=mask, kv_frozen=kv_frozen, active_mask=active_mask,
+		)
 		if film is not None:
 			s1, b1, g1, s2, b2, g2 = film.to(x.dtype).unbind(0)
 			x = x + g1 * self.attn.forward_cached(
-				self.norm1(x) * (1.0 + s1) + b1, self_cache, pos_offset, window=window, mask=mask
+				self.norm1(x) * (1.0 + s1) + b1, self_cache, pos_offset, **attn_kw
 			)
 			return x + g2 * self.ffn(self.norm2(x) * (1.0 + s2) + b2)
-		x = x + self.attn.forward_cached(self.norm1(x), self_cache, pos_offset, window=window, mask=mask)
+		x = x + self.attn.forward_cached(self.norm1(x), self_cache, pos_offset, **attn_kw)
 		return x + self.ffn(self.norm2(x))
 
 

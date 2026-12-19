@@ -23,7 +23,7 @@ from .model import (
 	bpb, build_model, count_active_params, count_params, count_pkm_params,
 	flops_per_byte, lm_loss,
 )
-from .optim import build_optimizers, clip_dense_grad_norm_
+from .optim import build_optimizers, clip_dense_grad_norm_, is_sparse_static_param
 
 
 def lr_factor(
@@ -267,15 +267,13 @@ def main():
 		pkm_lr_mult=tc.pkm_lr_mult, pkm_key_lr_mult=tc.pkm_key_lr_mult,
 	)
 
-	# Track EMA only on dense trainable parameters (skip massive sparse PKM tables to save VRAM/time).
-	sm = getattr(getattr(model, "core", None), "static_memory", None)
-	is_sparse_pkm = sm is not None and sm.sparse
+	# Track EMA only on dense trainable parameters (skip massive sparse static-memory tables).
 	ema = None
 	if tc.ema_decay > 0:
 		ema = {
 			n: p.detach().clone()
 			for n, p in model.named_parameters()
-			if p.requires_grad and not (is_sparse_pkm and n.endswith("static_memory.pkm_values.weight"))
+			if p.requires_grad and not is_sparse_static_param(model, n)
 		}
 
 	start_step = 0
@@ -296,10 +294,11 @@ def main():
 	n_active = count_active_params(model)
 	n_pkm = count_pkm_params(model)
 	fpb = flops_per_byte(model)
+	sm_tag = "engram" if getattr(mc, "static_memory_type", "pkm") == "engram" and mc.use_static_memory else "pkm"
 	(out / "config.json").write_text(json.dumps(cfg.to_dict(), indent=2))
 	print(
 		f"mode={tc.train_mode} policy={policy} model={mc.model_type} "
-		f"total={n_total / 1e6:.2f}M active={n_active / 1e6:.2f}M pkm={n_pkm / 1e6:.2f}M "
+		f"total={n_total / 1e6:.2f}M active={n_active / 1e6:.2f}M {sm_tag}={n_pkm / 1e6:.2f}M "
 		f"trainable={n_train / 1e6:.2f}M flops/byte={fpb / 1e6:.1f}M"
 	)
 
@@ -321,7 +320,11 @@ def main():
 		mc.model_type == "lumen"
 		and (
 			(mc.use_router and not mc.bypass_router)
-			or (mc.use_static_memory and not mc.bypass_pkm and mc.pkm_balance_weight > 0.0)
+			or (
+				mc.use_static_memory and not mc.bypass_pkm
+				and getattr(mc, "static_memory_type", "pkm") == "pkm"
+				and mc.pkm_balance_weight > 0.0
+			)
 			or use_mtp
 		)
 	)
@@ -374,13 +377,15 @@ def main():
 							tb.add_scalar(f"patch/{k}", v, step)
 			if sm is not None:
 				st = sm.usage_stats()
+				tag = "engram" if getattr(sm, "is_engram", False) else "pkm"
+				extra = f" alpha {st['alpha_mean']:.3f}" if "alpha_mean" in st else ""
 				print(
-					f"  [pkm] hit_frac {st['hit_frac']:.4f} kl {st['kl']:.3f} "
-					f"selections {st['selections']:.0f} gate_rms {st['gate_rms']:.3f}"
+					f"  [{tag}] hit_frac {st['hit_frac']:.4f} kl {st['kl']:.3f} "
+					f"selections {st['selections']:.0f} gate_rms {st['gate_rms']:.3f}{extra}"
 				)
 				if tb:
 					for k, v in st.items():
-						tb.add_scalar(f"pkm/{k}", v, step)
+						tb.add_scalar(f"{tag}/{k}", v, step)
 				sm.reset_stats()
 			if cm is not None:
 				cs = cm.health_stats()

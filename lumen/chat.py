@@ -231,7 +231,7 @@ def main():
 
 	print(
 		f"LUMEN Chat ready on {device} "
-		f"(active={count_active_params(model)/1e6:.1f}M, pkm={count_pkm_params(model)/1e6:.1f}M, max_ctx={cfg.max_seq_len} B)"
+		f"(active={count_active_params(model)/1e6:.1f}M, static={count_pkm_params(model)/1e6:.1f}M, max_ctx={cfg.max_seq_len} B)"
 	)
 	print("Commands: /reset, /system <prompt>, /stats, /help, /quit\n")
 

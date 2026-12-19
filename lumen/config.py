@@ -40,7 +40,7 @@ class ModelConfig:
 	use_flex_attention: bool = False  # compiled sliding masks via FlexAttention (SDPA fallback when eager)
 	tie_embeddings: bool = False
 
-	# Reasoning core (residual loop + monotonic MoR + post-core Sparse PKM + loop-0 ContextMemory)
+	# Reasoning core (residual loop + monotonic MoR + post-core static memory PKM/Engram + loop-0 ContextMemory)
 	d_core: int = 256
 	n_heads_core: int = 4
 	core_layers: int = 2  # layers in the shared block
@@ -52,6 +52,7 @@ class ModelConfig:
 
 	# Optional modules
 	use_static_memory: bool = False
+	static_memory_type: str = "pkm"  # "pkm" | "engram" (post-core static memory slot)
 	use_context_memory: bool = False
 	use_router: bool = False
 	memory_gate_init: float = 0.1
@@ -63,6 +64,16 @@ class ModelConfig:
 	pkm_sparse: bool = True  # single flattened EmbeddingBag(sparse=True) for O(touched) VRAM/updates
 	pkm_query_noise: float = 0.0  # training-only Gaussian jitter on PKM queries to boost slot coverage
 	pkm_balance_weight: float = 0.0  # auxiliary subkey load-balancing loss weight
+	# Static memory (post-core DeepSeek-style Engram): byte->patch pseudo-token then hashed n-gram lookup.
+	engram_max_ngram_size: int = 3  # orders 2..max_ngram_size (3 -> bigrams + trigrams)
+	engram_heads: int = 8  # heads per n-gram order
+	engram_head_dim: int = 16  # embedding dim per head -> embed_per_order = engram_heads * engram_head_dim
+	engram_vocab_size: int = 8192  # base prime table rows per head (unique prime per order/head)
+	engram_sparse: bool = True  # sparse Embedding table (SparseRowRMS, O(touched) grads/updates)
+	engram_lowercase: bool = True  # ASCII lowercase bytes before patch hashing
+	engram_seed: int = 0  # odd multiplicative-XOR n-gram hash multipliers seed
+	engram_kernel_size: int = 4  # causal depthwise short-conv kernel size
+	engram_dilation: int = 0  # 0 = engram_max_ngram_size (DeepSeek Engram default)
 	# Fast-pretrain stage bypasses (keep weights in checkpoint for strict=True transfer, skip compute)
 	bypass_pkm: bool = False
 	bypass_context_memory: bool = False
