@@ -1,6 +1,4 @@
-# LUMEN (Latent Unified Memory & Execution Network)
-
-> **Current implementation: LUMEN v6.3** (branch `lumen`, commit `8e9fa5c`).
+> **Current implementation: v6.3** (commit `8e9fa5c`).
 > Older generations (v1–v5.3) were removed from the tree and are archived under git tags `v1` … `v5.3`.
 > The *Technical Specification* below is the original design document; section 0 describes what the code actually implements today.
 
