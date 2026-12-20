@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import torch
-import torch.nn as nn
+from torch import Tensor
+from torch.nn import Module
+from torch.optim import Optimizer, AdamW
+from torch.nn.utils import clip_grad_norm_
 
 # Name fragments that always go to AdamW, even if 2D.
 ADAMW_KEYWORDS = (
@@ -12,7 +15,7 @@ ADAMW_KEYWORDS = (
 
 
 @torch.no_grad()
-def zeropower_via_newtonschulz5(G: torch.Tensor, steps: int = 5) -> torch.Tensor:
+def zeropower_via_newtonschulz5(G: Tensor, steps: int = 5) -> Tensor:
 	"""Orthogonalize G with a quintic Newton-Schulz iteration (Keller Jordan)."""
 	assert G.ndim == 2
 	a, b, c = 3.4445, -4.7750, 2.0315
@@ -54,7 +57,7 @@ def _zeropower_batched(Gs, steps: int = 5):
 	return X.to(Gs[0].dtype).unbind(0)
 
 
-class Muon(torch.optim.Optimizer):
+class Muon(Optimizer):
 	def __init__(
 		self,
 		params,
@@ -116,7 +119,7 @@ class Muon(torch.optim.Optimizer):
 		return loss
 
 
-class SparseRowRMS(torch.optim.Optimizer):
+class SparseRowRMS(Optimizer):
 	"""Lazy row-wise adaptive optimizer for massive sparse PKM tables (O(N) state = 8 bytes/slot).
 
 	Only updates rows touched by the current sparse gradient, tracking per-slot hit count
@@ -198,7 +201,7 @@ class SparseRowRMS(torch.optim.Optimizer):
 		return loss
 
 
-def is_sparse_static_param(model: nn.Module, name: str) -> bool:
+def is_sparse_static_param(model: Module, name: str) -> bool:
 	"""True for the sparse slot table of either PKM or Engram static memory."""
 	sm = getattr(getattr(model, "core", None), "static_memory", None)
 	if sm is None or not getattr(sm, "sparse", False):
@@ -211,7 +214,7 @@ def is_sparse_static_param(model: nn.Module, name: str) -> bool:
 _is_sparse_pkm_param = is_sparse_static_param
 
 
-def split_params(model: nn.Module):
+def split_params(model: Module):
 	muon, adamw = [], []
 	for name, p in model.named_parameters():
 		if not p.requires_grad:
@@ -225,7 +228,7 @@ def split_params(model: nn.Module):
 	return muon, adamw
 
 
-def split_params_detailed(model: nn.Module):
+def split_params_detailed(model: Module):
 	"""Partition trainable params into (muon, adamw_base, adamw_pkm, sparse_pkm)."""
 	muon, adamw_base, adamw_pkm, sparse_pkm = [], [], [], []
 	for name, p in model.named_parameters():
@@ -242,16 +245,16 @@ def split_params_detailed(model: nn.Module):
 	return muon, adamw_base, adamw_pkm, sparse_pkm
 
 
-def clip_dense_grad_norm_(model: nn.Module, max_norm: float) -> torch.Tensor:
+def clip_dense_grad_norm_(model: Module, max_norm: float) -> Tensor:
 	"""Clip grad norm over dense parameters only (sparse static rows clip per-row inside SparseRowRMS)."""
 	dense_params = [p for p in model.parameters() if p.grad is not None and not p.grad.is_sparse]
 	if not dense_params:
 		return torch.tensor(0.0)
-	return torch.nn.utils.clip_grad_norm_(dense_params, max_norm)
+	return clip_grad_norm_(dense_params, max_norm)
 
 
 def build_optimizers(
-	model: nn.Module,
+	model: Module,
 	learn_rate: float,
 	weight_decay: float = 0.0,
 	pkm_lr_mult: float = 5.0,
@@ -284,7 +287,7 @@ def build_optimizers(
 	if adamw_groups:
 		all_adam_p = [p for g in adamw_groups for p in g["params"]]
 		opts.append(
-			torch.optim.AdamW(
+			AdamW(
 				adamw_groups,
 				lr=learn_rate,
 				betas=(0.9, 0.95),

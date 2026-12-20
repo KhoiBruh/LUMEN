@@ -19,6 +19,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from torch import Tensor, cuda
 import torch.nn.functional as F
 from safetensors.torch import load_model
 
@@ -75,7 +76,7 @@ def unlock_concepts_for_eval(model):
 		model.patcher.max_concepts = old_pt
 
 
-def _pad_for_model(model, x: torch.Tensor) -> tuple[torch.Tensor, int]:
+def _pad_for_model(model, x: Tensor) -> tuple[Tensor, int]:
 	"""Right-pad x [B, L] to a multiple of patch_size for fixed-patcher LUMEN."""
 	L = x.shape[1]
 	if isinstance(model, LumenModel) and model.cfg.patcher == "fixed":
@@ -406,7 +407,7 @@ def eval_probes_suite(model, data_dir: Path, device: str, amp_ctx, quick: bool =
 			all_patch_len = []
 			loop_means = [[] for _ in range(model.cfg.n_loops)]
 
-			captured: list[torch.Tensor] = []
+			captured: list[Tensor] = []
 
 			def hook(_, __, output):
 				captured.append(output.detach().float().cpu())
@@ -518,22 +519,22 @@ def eval_speed_vram_suite(model, device: str, amp_ctx, quick: bool = False) -> d
 			bs = 4 if seq_len <= 2048 else 2
 			x = torch.randint(0, 256, (bs, seq_len), device=device)
 			if is_cuda:
-				torch.cuda.empty_cache()
-				torch.cuda.reset_peak_memory_stats()
+				cuda.empty_cache()
+				cuda.reset_peak_memory_stats()
 			# Warmup
 			with amp_ctx():
 				_ = model(x)
 			if is_cuda:
-				torch.cuda.synchronize()
-				torch.cuda.reset_peak_memory_stats()
+				cuda.synchronize()
+				cuda.reset_peak_memory_stats()
 			t0 = time.perf_counter()
 			for _ in range(n_iters):
 				with amp_ctx():
 					_ = model(x)
 			if is_cuda:
-				torch.cuda.synchronize()
+				cuda.synchronize()
 			dt = (time.perf_counter() - t0) / n_iters
-			peak_mb = torch.cuda.max_memory_allocated() / (1024 ** 2) if is_cuda else 0.0
+			peak_mb = cuda.max_memory_allocated() / (1024 ** 2) if is_cuda else 0.0
 			out["prefill"][str(seq_len)] = {
 				"batch_size": bs,
 				"ms": dt * 1000.0,
@@ -547,7 +548,7 @@ def eval_speed_vram_suite(model, device: str, amp_ctx, quick: bool = False) -> d
 		with amp_ctx():
 			_ = generate(model, prompt[:64], max_new=8, temperature=0.0, stop_byte=None, device=device, use_cache=True)
 		if is_cuda:
-			torch.cuda.synchronize()
+			cuda.synchronize()
 
 		t0 = time.perf_counter()
 		with amp_ctx():
@@ -556,7 +557,7 @@ def eval_speed_vram_suite(model, device: str, amp_ctx, quick: bool = False) -> d
 				device=device, use_cache=True, speculative=False
 			)
 		if is_cuda:
-			torch.cuda.synchronize()
+			cuda.synchronize()
 		dt_c = time.perf_counter() - t0
 
 		# MTP self-speculative decode (when mtp_steps > 0)
@@ -569,7 +570,7 @@ def eval_speed_vram_suite(model, device: str, amp_ctx, quick: bool = False) -> d
 					device=device, use_cache=True, speculative=True, stats=spec_stats
 				)
 			if is_cuda:
-				torch.cuda.synchronize()
+				cuda.synchronize()
 			dt_s = time.perf_counter() - t0
 			out["decode"]["b1_spec_B_s"] = dec_steps / max(dt_s, 1e-9)
 			out["decode"]["b1_spec_bytes_per_step"] = spec_stats.get("generated_bytes", 0) / max(spec_stats.get("forward_calls", 1), 1)
@@ -581,7 +582,7 @@ def eval_speed_vram_suite(model, device: str, amp_ctx, quick: bool = False) -> d
 		with amp_ctx():
 			_ = generate(model, prompt, max_new=uncached_steps, temperature=0.0, stop_byte=None, device=device, use_cache=False)
 		if is_cuda:
-			torch.cuda.synchronize()
+			cuda.synchronize()
 		dt_u = time.perf_counter() - t0
 
 		out["decode"]["b1_cached_B_s"] = dec_steps / max(dt_c, 1e-9)
@@ -599,13 +600,13 @@ def eval_speed_vram_suite(model, device: str, amp_ctx, quick: bool = False) -> d
 			with amp_ctx():
 				_ = model.forward_cached(xp, cache)
 			if is_cuda:
-				torch.cuda.synchronize()
+				cuda.synchronize()
 			t0 = time.perf_counter()
 			with amp_ctx():
 				for _ in range(b_steps):
 					_ = model.forward_cached(nxt, cache)
 			if is_cuda:
-				torch.cuda.synchronize()
+				cuda.synchronize()
 			dt_b = time.perf_counter() - t0
 			out["decode"]["b16_cached_B_s"] = (B * b_steps) / max(dt_b, 1e-9)
 		else:
@@ -783,7 +784,7 @@ def main():
 	ap.add_argument("--quick", action="store_true", help="Fast smoke-test mode with fewer samples")
 	args = ap.parse_args()
 
-	device = "cuda" if torch.cuda.is_available() else "cpu"
+	device = "cuda" if cuda.is_available() else "cpu"
 	dtype = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}[args.dtype]
 	if device == "cpu" and dtype != torch.float32:
 		dtype = torch.float32
@@ -837,7 +838,7 @@ def main():
 		all_results.append(res)
 		del model
 		if device.startswith("cuda"):
-			torch.cuda.empty_cache()
+			cuda.empty_cache()
 
 	(out_dir / "results.json").write_text(json.dumps(all_results, indent=2))
 	md = _render_markdown(all_results)

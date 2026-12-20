@@ -16,12 +16,12 @@ from __future__ import annotations
 import argparse
 import json
 import random
-import re
 import time
 from collections import defaultdict
 from pathlib import Path
 
 import torch
+from torch import cuda
 from safetensors.torch import load_model
 
 from .chat_format import EOT_BYTE, format_prompt
@@ -221,7 +221,7 @@ def evaluate_checkpoint(
 	max_new: int = 220,
 	limit: int = 0,
 ):
-	device = "cuda" if torch.cuda.is_available() else "cpu"
+	device = "cuda" if cuda.is_available() else "cpu"
 	cfg = load_config(config_path)
 	cfg.model.entropy_max_concepts = 0
 	if threshold > 0.0:
@@ -256,8 +256,8 @@ def evaluate_checkpoint(
 		32, temperature=0.0, device=device, stop_byte=EOT_BYTE, speculative=speculative,
 	)
 	loops_log.clear()
-	if torch.cuda.is_available():
-		torch.cuda.synchronize()
+	if cuda.is_available():
+		cuda.synchronize()
 
 	for i, row in enumerate(rows):
 		prompt = format_prompt([{"role": "user", "content": row["question"]}])
@@ -266,8 +266,8 @@ def evaluate_checkpoint(
 			model, prompt, max_new, temperature=0.0, device=device,
 			stop_byte=EOT_BYTE, speculative=speculative,
 		)
-		if torch.cuda.is_available():
-			torch.cuda.synchronize()
+		if cuda.is_available():
+			cuda.synchronize()
 		dt = time.perf_counter() - t0
 		total_time += dt
 		total_bytes += len(gen_bytes)

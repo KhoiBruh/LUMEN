@@ -5,10 +5,11 @@ import codecs
 from typing import Iterator
 
 import torch
+from torch import Tensor
 
 
 @torch.no_grad()
-def next_byte_logits(model, ctx: torch.Tensor) -> torch.Tensor:
+def next_byte_logits(model, ctx: Tensor) -> Tensor:
 	"""ctx [B, L] -> logits for byte L, shape [B, 256]."""
 	cfg = model.cfg
 	P = cfg.patch_size if (cfg.model_type == "lumen" and cfg.patcher == "fixed") else 1
@@ -28,12 +29,12 @@ def next_byte_logits(model, ctx: torch.Tensor) -> torch.Tensor:
 
 
 def _apply_ngram_repetition_penalty(
-	logits: torch.Tensor,
+	logits: Tensor,
 	history: list[int],
 	penalty: float,
 	ngram: int = 8,
 	window: int = 512,
-) -> torch.Tensor:
+) -> Tensor:
 	"""Penalize next bytes that would repeat an existing n-gram suffix in recent output."""
 	if penalty <= 1.0 or len(history) < ngram:
 		return logits
@@ -56,14 +57,14 @@ def _apply_ngram_repetition_penalty(
 
 
 def _filtered_probs(
-	logits: torch.Tensor,
+	logits: Tensor,
 	temperature: float = 0.8,
 	top_k: int = 50,
 	top_p: float = 1.0,
 	min_p: float = 0.0,
 	repetition_penalty: float = 1.0,
 	history: list[int] | None = None,
-) -> torch.Tensor:
+) -> Tensor:
 	"""Apply repetition penalty, temperature, top-k, min-p, top-p and return normalized probs [B, 256]."""
 	if repetition_penalty > 1.0 and history:
 		logits = _apply_ngram_repetition_penalty(logits, history, repetition_penalty)
@@ -93,14 +94,14 @@ def _filtered_probs(
 
 
 def sample_byte(
-	logits: torch.Tensor,
+	logits: Tensor,
 	temperature: float = 0.8,
 	top_k: int = 50,
 	top_p: float = 1.0,
 	min_p: float = 0.0,
 	repetition_penalty: float = 1.0,
 	history: list[int] | None = None,
-) -> torch.Tensor:
+) -> Tensor:
 	"""Sample next byte [B, 1] with temperature, top-k, top-p, min-p, and n-gram rep penalty."""
 	if temperature <= 0:
 		if repetition_penalty > 1.0 and history:
@@ -114,7 +115,7 @@ def sample_byte(
 	return torch.multinomial(probs, 1)
 
 
-def _sample_byte(logits: torch.Tensor, temperature: float, top_k: int) -> torch.Tensor:
+def _sample_byte(logits: Tensor, temperature: float, top_k: int) -> Tensor:
 	return sample_byte(logits, temperature=temperature, top_k=top_k)
 
 
@@ -176,7 +177,7 @@ def _stream_generate_speculative(
 		return
 
 	pending: list[int] = [b0]
-	h_anchor: torch.Tensor = h_out[:, -1:]  # hidden state right before pending[-1]
+	h_anchor: Tensor = h_out[:, -1:]  # hidden state right before pending[-1]
 	byte_buf = torch.empty((1, 1), dtype=torch.long, device=device)
 
 	while len(generated) < max_new:
@@ -234,7 +235,7 @@ def _stream_generate_speculative(
 
 		# 1. Draft K candidate bytes with ultra-light MTP head (zero attention).
 		draft_bytes: list[int] = []
-		draft_probs: list[torch.Tensor | None] = []
+		draft_probs: list[Tensor | None] = []
 		h_cur = h_anchor
 		cond_b = pending[-1]
 		sim_hist = list(generated) if repetition_penalty > 1.0 else None

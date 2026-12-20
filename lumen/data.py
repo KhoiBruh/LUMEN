@@ -169,7 +169,7 @@ def prepare_sft(
 					fm.write(b"".join(m_buf))
 					b_buf.clear()
 					m_buf.clear()
-				if budget > 0 and written >= budget:
+				if 0 < budget <= written:
 					break
 			if b_buf:
 				fb.write(b"".join(b_buf))

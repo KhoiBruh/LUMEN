@@ -12,9 +12,14 @@ import time
 from typing import Iterator
 
 import torch
+from torch.nn import Module
+from torch import Tensor
 
 from .chat_format import (
-	AST_BYTE, DOC_SEP_BYTE, EOT_BYTE, encode_turn, format_incremental_user_turn,
+	DOC_SEP_BYTE,
+	EOT_BYTE,
+	encode_turn,
+	format_incremental_user_turn
 )
 from .generate import sample_byte
 
@@ -24,7 +29,7 @@ class ChatSession:
 
 	def __init__(
 		self,
-		model: torch.nn.Module,
+		model: Module,
 		device: str = "cpu",
 		dtype: torch.dtype = torch.float32,
 		system_prompt: str = "You are LUMEN, a helpful and concise AI assistant.",
@@ -73,7 +78,7 @@ class ChatSession:
 		self.prev_ended_with_eot = True
 		self.last_stats.clear()
 
-	def _rebuild_rolled_window(self, incoming: bytes) -> torch.Tensor:
+	def _rebuild_rolled_window(self, incoming: bytes) -> Tensor:
 		"""When context approaches max_seq_len, roll window keeping system prompt + recent bytes."""
 		max_len = self.model.cfg.max_seq_len
 		sys_prefix = bytes([DOC_SEP_BYTE]) + (encode_turn("system", self.system_prompt) if self.system_prompt else b"")

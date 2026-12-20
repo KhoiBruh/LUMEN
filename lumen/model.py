@@ -4,26 +4,41 @@ from __future__ import annotations
 import math
 
 import torch
-import torch.nn as nn
-import torch.nn.functional as F
+from torch import compiler
+from torch import Tensor
+from torch.nn.functional import cross_entropy
+from torch.nn import init, Embedding, ModuleList, Module, Linear
+from torch.utils.checkpoint import checkpoint
 
 from .config import ModelConfig
-from .modules.common import Block, KVCache, RMSNorm, RotaryEmbedding, chunk_causal_mask, sliding_block_mask, sliding_causal_mask
+from .modules.common import (
+	Block,
+	KVCache,
+	RMSNorm,
+	RotaryEmbedding,
+	chunk_causal_mask,
+	sliding_block_mask,
+	sliding_causal_mask
+)
 from .modules.core import CoreCache, LoopedCore
 from .modules.decoder import ByteDecoder
 from .modules.encoder import ByteEncoder
-from .modules.engram import compute_fixed_chunk_tokens, compute_patch_tokens, patch_token_from_bytes
-from .modules.patcher import EntropyPatcher, EntropyPatcherCache, build_patcher
+from .modules.engram import (
+	compute_fixed_chunk_tokens,
+	compute_patch_tokens,
+	patch_token_from_bytes
+)
+from .modules.patcher import build_patcher
 
 
-def _init_weights(module: nn.Module):
+def _init_weights(module: Module):
 	for m in module.modules():
 		if getattr(m, "_lp_isolated_init", False):
 			continue
-		if isinstance(m, nn.Linear) and m.weight.requires_grad:
-			nn.init.normal_(m.weight, std=m.in_features ** -0.5)
-		elif isinstance(m, nn.Embedding) and m.weight.requires_grad and m.weight.shape[0] == 256:
-			nn.init.normal_(m.weight, std=m.weight.shape[1] ** -0.5)
+		if isinstance(m, Linear) and m.weight.requires_grad:
+			init.normal_(m.weight, std=m.in_features ** -0.5)
+		elif isinstance(m, Embedding) and m.weight.requires_grad and m.weight.shape[0] == 256:
+			init.normal_(m.weight, std=m.weight.shape[1] ** -0.5)
 
 
 class LumenCache:
@@ -34,10 +49,10 @@ class LumenCache:
 		self.enc_kv: list[KVCache] = [KVCache(cfg.max_seq_len) for _ in range(cfg.enc_layers)]
 		self.core_cache: CoreCache = model.core.init_cache()
 		self.dec_self_kv: list[KVCache] = [KVCache(cfg.max_seq_len) for _ in range(cfg.dec_layers)]
-		self.cur_slot_kv: tuple[torch.Tensor, torch.Tensor] | None = None
-		self.fast_mem_state: torch.Tensor | None = None
+		self.cur_slot_kv: tuple[Tensor, Tensor] | None = None
+		self.fast_mem_state: Tensor | None = None
 		self.concept_lang_cap: int = model.core.rope_max + 1
-		self.concept_lang: torch.Tensor | None = None
+		self.concept_lang: Tensor | None = None
 		self.n_concepts: int = 0
 		self.ent_cache = (
 			model.patcher.init_cache() if hasattr(model.patcher, "init_cache") else None
@@ -45,8 +60,8 @@ class LumenCache:
 		self.bos_initialized: bool = False
 		self.byte_pos: int = 0
 		self.completed_patches: int = 0
-		self.patch_buf: list[torch.Tensor] = []
-		self.patch_x_buf: list[torch.Tensor] = []
+		self.patch_buf: list[Tensor] = []
+		self.patch_x_buf: list[Tensor] = []
 
 	def reset(self):
 		for c in self.enc_kv:
@@ -104,7 +119,7 @@ class LumenCache:
 		self.patch_x_buf = list(patch_x_buf)
 
 
-class LumenModel(nn.Module):
+class LumenModel(Module):
 	def __init__(self, cfg: ModelConfig):
 		super().__init__()
 		self.cfg = cfg
@@ -114,7 +129,7 @@ class LumenModel(nn.Module):
 		self.decoder = ByteDecoder(cfg)
 		self.kfill_no_grad_encoder = False
 		_init_weights(self)
-		nn.init.normal_(self.core.step_emb.weight, std=self.core.step_emb.weight.shape[1] ** -0.5)
+		init.normal_(self.core.step_emb.weight, std=self.core.step_emb.weight.shape[1] ** -0.5)
 		if cfg.tie_embeddings:
 			self.decoder.lm_head.weight = self.encoder.embed.weight
 
@@ -206,7 +221,7 @@ class LumenModel(nn.Module):
 		sm = self.core.static_memory
 		return sm is not None and getattr(sm, "requires_tokens", False) and not self.core.bypass_pkm
 
-	def _compute_patch_tokens(self, x: torch.Tensor, patch_ids: torch.Tensor) -> torch.Tensor | None:
+	def _compute_patch_tokens(self, x: Tensor, patch_ids: Tensor) -> Tensor | None:
 		"""Hash each patch's raw bytes -> Engram pseudo-token IDs [B, C] (None unless Engram active)."""
 		if not self._engram_active():
 			return None
@@ -222,9 +237,9 @@ class LumenModel(nn.Module):
 		)
 
 	def forward(
-		self, x: torch.Tensor, return_aux: bool = False,
-		mtp_targets: torch.Tensor | None = None,
-		mtp_loss_mask: torch.Tensor | None = None
+		self, x: Tensor, return_aux: bool = False,
+		mtp_targets: Tensor | None = None,
+		mtp_loss_mask: Tensor | None = None
 	):
 		"""x [B,T] -> logits [B,T,256] (logits[:, t] predicts x[:, t+1])."""
 		patch_ids, avail = self.patcher.patch_ids_and_avail(x)
@@ -296,7 +311,7 @@ class LumenModel(nn.Module):
 		return self.decoder(h_bytes, h, avail)
 
 	@torch.no_grad()
-	def draft_mtp_step(self, h_prev: torch.Tensor, byte_ids: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
+	def draft_mtp_step(self, h_prev: Tensor, byte_ids: Tensor, k: int) -> tuple[Tensor, Tensor]:
 		"""Advance lightweight MTP head 1 step: (h_prev [B, 1, D], byte_ids [B, 1]) -> (logits [B, 256], h_next [B, 1, D])."""
 		e = self.encoder.embed(byte_ids.long())
 		h_next = self.decoder.mtp.step(h_prev, e, k)
@@ -319,7 +334,7 @@ class LumenModel(nn.Module):
 		cache.patch_x_buf.clear()
 		return self.encoder.pool_patch(patch_h)
 
-	def _push_concepts_to_decoder(self, concepts: torch.Tensor, cache: LumenCache) -> tuple[torch.Tensor, torch.Tensor] | None:
+	def _push_concepts_to_decoder(self, concepts: Tensor, cache: LumenCache) -> tuple[Tensor, Tensor] | None:
 		start = cache.n_concepts
 		new_slots = None
 		c_lang = self.decoder.to_lang(concepts)
@@ -346,21 +361,21 @@ class LumenModel(nn.Module):
 
 	@staticmethod
 	def _resolve_fast_mem(
-		prev_fast_state: torch.Tensor | None, new_concepts: torch.Tensor | None,
-		prev_idx: int, avail_t: torch.Tensor | None, L: int, cache: LumenCache
+		prev_fast_state: Tensor | None, new_concepts: Tensor | None,
+		prev_idx: int, avail_t: Tensor | None, L: int, cache: LumenCache
 	) -> tuple | None:
 		if cache.fast_mem_state is None:
 			return None
 		if L == 1 or new_concepts is None:
-			return ("state", cache.fast_mem_state)
-		return ("chunk", prev_fast_state, new_concepts, avail_t - prev_idx, cache.fast_mem_state)
+			return "state", cache.fast_mem_state
+		return "chunk", prev_fast_state, new_concepts, avail_t - prev_idx, cache.fast_mem_state
 
 	@staticmethod
 	def _resolve_slot_kv(
-		prev_slot_kv: tuple[torch.Tensor, torch.Tensor] | None,
-		new_slots: tuple[torch.Tensor, torch.Tensor] | None,
-		prev_idx: int, avail_t: torch.Tensor | None, L: int, cache: LumenCache
-	) -> tuple[torch.Tensor, torch.Tensor] | None:
+		prev_slot_kv: tuple[Tensor, Tensor] | None,
+		new_slots: tuple[Tensor, Tensor] | None,
+		prev_idx: int, avail_t: Tensor | None, L: int, cache: LumenCache
+	) -> tuple[Tensor, Tensor] | None:
 		if cache.cur_slot_kv is None:
 			return None
 		if L == 1 or new_slots is None:
@@ -371,7 +386,7 @@ class LumenModel(nn.Module):
 		return ck[:, rel], cv[:, rel]
 
 	def _forward_cached_exact(
-		self, x: torch.Tensor, h_bytes: torch.Tensor, cache: LumenCache, return_hidden: bool = False
+		self, x: Tensor, h_bytes: Tensor, cache: LumenCache, return_hidden: bool = False
 	):
 		"""Incremental forward for decoder_shift='exact' (zero boundary lag)."""
 		_, L = x.shape
@@ -408,8 +423,8 @@ class LumenModel(nn.Module):
 					cache.patch_buf.append(h_bytes)
 					cache.patch_x_buf.append(x)
 				else:
-					completed_h0s: list[torch.Tensor] = []
-					completed_tokens: list[torch.Tensor] = []
+					completed_h0s: list[Tensor] = []
+					completed_tokens: list[Tensor] = []
 					split_open = a_end * P - pos
 					if cache.patch_buf:
 						first_end = (n_done + 1) * P - pos
@@ -436,7 +451,6 @@ class LumenModel(nn.Module):
 									x[:, rem_start:split_open], P, sm.max_patch_size, lowercase=sm.lowercase
 								)
 							)
-						n_done = a_end
 
 					if split_open < L:
 						cache.patch_buf = [h_bytes[:, split_open:]]
@@ -517,7 +531,6 @@ class LumenModel(nn.Module):
 									sm.max_patch_size, lowercase=sm.lowercase
 								)
 							)
-						n_done = a_end
 
 					if split_open < L:
 						cache.patch_buf = [h_bytes[:, split_open:]]
@@ -551,7 +564,7 @@ class LumenModel(nn.Module):
 		cache.byte_pos = pos + L
 		return out
 
-	def forward_cached(self, x: torch.Tensor, cache: LumenCache, return_hidden: bool = False):
+	def forward_cached(self, x: Tensor, cache: LumenCache, return_hidden: bool = False):
 		"""Incremental forward: x [B, L] -> logits [B, L, 256] (or (logits, h_dec)), updating cache in place."""
 		B, L = x.shape
 		pos = cache.byte_pos
@@ -579,7 +592,7 @@ class BaselineCache:
 		self.byte_pos = 0
 
 	def snapshot(self) -> tuple:
-		return ([c.length for c in self.kv], self.byte_pos)
+		return [c.length for c in self.kv], self.byte_pos
 
 	def restore(self, snap: tuple) -> None:
 		lens, byte_pos = snap
@@ -588,21 +601,21 @@ class BaselineCache:
 		self.byte_pos = byte_pos
 
 
-class BaselineModel(nn.Module):
+class BaselineModel(Module):
 	"""Dense causal byte-level Transformer."""
 
 	def __init__(self, cfg: ModelConfig):
 		super().__init__()
 		self.cfg = cfg
 		d = cfg.d_model
-		self.embed = nn.Embedding(cfg.vocab_size, d)
+		self.embed = Embedding(cfg.vocab_size, d)
 		rope = RotaryEmbedding(d // cfg.n_heads, cfg.max_seq_len, cfg.rope_base)
-		self.layers = nn.ModuleList(
+		self.layers = ModuleList(
 			Block(d, cfg.n_heads, rope, cfg.ffn_mult, qk_norm=cfg.use_qk_norm)
 			for _ in range(cfg.n_layers)
 		)
 		self.norm = RMSNorm(d)
-		self.lm_head = nn.Linear(d, cfg.vocab_size, bias=False)
+		self.lm_head = Linear(d, cfg.vocab_size, bias=False)
 		self.grad_ckpt = False
 		_init_weights(self)
 
@@ -615,13 +628,13 @@ class BaselineModel(nn.Module):
 		window = self.cfg.baseline_window
 		if window <= 0 or T <= window:
 			mask, bm, is_causal = None, None, True
-		elif self.cfg.use_flex_attention and x.is_cuda and T >= 128 and (T % 128 == 0 or torch.compiler.is_compiling()):
+		elif self.cfg.use_flex_attention and x.is_cuda and T >= 128 and (T % 128 == 0 or compiler.is_compiling()):
 			mask, bm, is_causal = None, sliding_block_mask(T, window, x.device), False
 		else:
 			mask, bm, is_causal = sliding_causal_mask(T, window, x.device), None, False
 		for layer in self.layers:
 			if self.grad_ckpt and self.training:
-				h = torch.utils.checkpoint.checkpoint(layer, h, mask, is_causal, bm, use_reentrant=False)
+				h = checkpoint(layer, h, mask, is_causal, bm, use_reentrant=False)
 			else:
 				h = layer(h, mask=mask, is_causal=is_causal, block_mask=bm)
 
@@ -630,13 +643,13 @@ class BaselineModel(nn.Module):
 	def init_cache(self) -> BaselineCache:
 		return BaselineCache(self)
 
-	def forward_cached(self, x: torch.Tensor, cache: BaselineCache) -> torch.Tensor:
+	def forward_cached(self, x: Tensor, cache: BaselineCache) -> Tensor:
 		"""Incremental forward: x [B, L] -> logits [B, L, 256], updating cache in place."""
 		_, L = x.shape
 		pos = cache.byte_pos
 		window = self.cfg.baseline_window
 		mask = None
-		if L > 1 and (pos > 0 or (window > 0 and L > window)):
+		if L > 1 and (pos > 0 or (0 < window < L)):
 			kv_start = max(0, pos - window + 1) if window > 0 else 0
 			mask = chunk_causal_mask(L, pos + L - kv_start, pos, kv_start, window, x.device)
 		h = self.embed(x.long())
@@ -646,7 +659,7 @@ class BaselineModel(nn.Module):
 		return self.lm_head(self.norm(h))
 
 
-def build_model(cfg: ModelConfig) -> nn.Module:
+def build_model(cfg: ModelConfig) -> Module:
 	if cfg.model_type == "lumen":
 		return LumenModel(cfg)
 	if cfg.model_type == "baseline":
@@ -655,14 +668,14 @@ def build_model(cfg: ModelConfig) -> nn.Module:
 	raise ValueError(f"unknown model_type {cfg.model_type}")
 
 
-def lm_loss(logits, targets, z_loss: float = 0.0, loss_mask: torch.Tensor | None = None):
+def lm_loss(logits, targets, z_loss: float = 0.0, loss_mask: Tensor | None = None):
 	"""Returns (total_loss, ce_nats). BPB = ce / ln 2.
 
 	If loss_mask [B, T] (0/1 bool or float) is given, computes CE and z-loss only on masked positions.
 	"""
 	logits = logits.float()
 	if loss_mask is None:
-		ce = F.cross_entropy(logits.reshape(-1, logits.shape[-1]), targets.reshape(-1).long())
+		ce = cross_entropy(logits.reshape(-1, logits.shape[-1]), targets.reshape(-1).long())
 		total = ce
 		if z_loss:
 			total = total + z_loss * torch.logsumexp(logits, -1).pow(2).mean()
@@ -670,7 +683,7 @@ def lm_loss(logits, targets, z_loss: float = 0.0, loss_mask: torch.Tensor | None
 
 	mask = loss_mask.float().reshape(-1)
 	denom = mask.sum().clamp_min(1.0)
-	ce_tok = F.cross_entropy(
+	ce_tok = cross_entropy(
 		logits.reshape(-1, logits.shape[-1]), targets.reshape(-1).long(), reduction="none"
 	)
 	ce = (ce_tok * mask).sum() / denom
@@ -685,7 +698,7 @@ def bpb(ce_nats: float) -> float:
 	return ce_nats / math.log(2)
 
 
-def count_params(model: nn.Module, include_frozen: bool = False) -> int:
+def count_params(model: Module, include_frozen: bool = False) -> int:
 	if include_frozen:
 		return sum(
 			p.numel() for n, p in model.named_parameters()
@@ -694,7 +707,7 @@ def count_params(model: nn.Module, include_frozen: bool = False) -> int:
 	return sum(p.numel() for p in model.parameters() if p.requires_grad)
 
 
-def count_pkm_params(model: nn.Module) -> int:
+def count_pkm_params(model: Module) -> int:
 	"""Total static-memory (PKM or Engram) parameters."""
 	sm = getattr(getattr(model, "core", None), "static_memory", None)
 	if sm is None:
@@ -702,7 +715,7 @@ def count_pkm_params(model: nn.Module) -> int:
 	return sum(p.numel() for p in sm.parameters())
 
 
-def count_active_params(model: nn.Module) -> int:
+def count_active_params(model: Module) -> int:
 	"""Total model params excluding sparse static-memory table (and frozen entropy LM)."""
 	total = count_params(model, include_frozen=True)
 	sm = getattr(getattr(model, "core", None), "static_memory", None)
@@ -713,7 +726,7 @@ def count_active_params(model: nn.Module) -> int:
 	return total - sm.pkm_values.weight.numel()
 
 
-def flops_per_byte(model: nn.Module) -> float:
+def flops_per_byte(model: Module) -> float:
 	"""Approximate training FLOPs per byte (6 * active params, loops counted R times).
 
 	Excludes sparse static-memory tables (only touched slots are read per concept).
