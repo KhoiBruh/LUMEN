@@ -15,7 +15,7 @@ from lumen.modules.engram import (
 	EngramMemory, compute_fixed_chunk_tokens, compute_patch_tokens,
 	patch_token_from_bytes,
 )
-from lumen.modules.stubs import StaticMemory
+from lumen.modules.memory import StaticMemory
 from lumen.optim import (
 	SparseRowRMS, build_optimizers, is_sparse_static_param, split_params_detailed,
 )

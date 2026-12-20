@@ -2,13 +2,15 @@
 from __future__ import annotations
 
 import torch
-import torch.nn as nn
-import torch.nn.functional as F
+from torch.nn import init, Embedding, Parameter, Module, ModuleList
+from torch.nn.functional import one_hot
 from torch.utils.checkpoint import checkpoint
 
 from .common import Block, KVCache, RMSNorm, RotaryEmbedding, chunk_causal_mask, sliding_causal_mask
 from .engram import EngramMemory
-from .stubs import ContextMemory, HaltingRouter, StaticMemory
+from .predictor import LatentPredictor
+from .memory import ContextMemory, StaticMemory
+from .router import HaltingRouter
 
 
 class CoreCache:
@@ -57,7 +59,7 @@ class CoreCache:
 		self.engram_conv_buf = engram_conv_buf
 
 
-class LoopedCore(nn.Module):
+class LoopedCore(Module):
 	def __init__(self, cfg):
 		super().__init__()
 		self.cfg = cfg
@@ -65,13 +67,13 @@ class LoopedCore(nn.Module):
 		rope_max = cfg.max_seq_len + 1 if cfg.patcher != "fixed" else cfg.max_seq_len // cfg.patch_size + 1
 		self.rope_max = rope_max
 		rope = RotaryEmbedding(d // cfg.n_heads_core, rope_max, cfg.rope_base)
-		self.layers = nn.ModuleList(
+		self.layers = ModuleList(
 			Block(d, cfg.n_heads_core, rope, cfg.ffn_mult, qk_norm=cfg.use_qk_norm)
 			for _ in range(cfg.core_layers)
 		)
-		self.step_emb = nn.Embedding(cfg.n_loops, d)
-		nn.init.normal_(self.step_emb.weight, std=d ** -0.5)
-		self.beta = nn.Parameter(torch.tensor(cfg.beta_init))
+		self.step_emb = Embedding(cfg.n_loops, d)
+		init.normal_(self.step_emb.weight, std=d ** -0.5)
+		self.beta = Parameter(torch.tensor(cfg.beta_init))
 		self.use_loop_film = bool(getattr(cfg, "core_loop_film", False))
 		if self.use_loop_film:
 			# Per-loop AdaRMSNorm + per-sublayer residual gates: [n_loops, core_layers, 6, d] -> (s1, b1, g1, s2, b2, g2).
@@ -79,7 +81,7 @@ class LoopedCore(nn.Module):
 			film_init = torch.zeros(cfg.n_loops, cfg.core_layers, 6, d)
 			film_init[:, :, 2, :] = 1.0
 			film_init[:, :, 5, :] = 1.0
-			self.loop_film = nn.Parameter(film_init)
+			self.loop_film = Parameter(film_init)
 		else:
 			self.loop_film = None
 		self.router_mode = str(getattr(cfg, "router_mode", "residual"))
@@ -98,14 +100,25 @@ class LoopedCore(nn.Module):
 				raise ValueError(f"Unknown static_memory_type: {sm_type!r}")
 		self.context_memory = ContextMemory(cfg) if cfg.use_context_memory else None
 		self.router = HaltingRouter(cfg) if cfg.use_router else None
+		self.latent_predictor = LatentPredictor(cfg) if getattr(cfg, "use_latent_predictor", False) else None
+		self.lp_hook_loop = int(getattr(cfg, "lp_hook_loop", 0))
+		assert self.lp_hook_loop >= -1, f"lp_hook_loop={self.lp_hook_loop} must be >= -1"
 		self.active_loops = cfg.active_loops if getattr(cfg, "active_loops", 0) > 0 else cfg.n_loops
 		assert 1 <= self.active_loops <= cfg.n_loops, f"active_loops={self.active_loops} not in [1, {cfg.n_loops}]"
 		self.bypass_pkm = bool(getattr(cfg, "bypass_pkm", False))
 		self.bypass_context_memory = bool(getattr(cfg, "bypass_context_memory", False))
 		self.bypass_router = bool(getattr(cfg, "bypass_router", False))
+		self.bypass_latent_predictor = bool(getattr(cfg, "bypass_latent_predictor", False))
 		self.core_window = cfg.core_window
 		self.grad_ckpt = False
 		self.kfill_no_grad_before = 0
+
+	def _eff_lp_loop(self) -> int:
+		if self.latent_predictor is None or self.bypass_latent_predictor:
+			return -2
+		if self.lp_hook_loop < 0:
+			return -1
+		return min(self.lp_hook_loop, self.active_loops - 1)
 
 	def _block(self, z, mask=None, loop_idx: int = 0):
 		films = self.loop_film[loop_idx] if self.loop_film is not None else None
@@ -147,15 +160,21 @@ class LoopedCore(nn.Module):
 	def forward(
 		self, h0: torch.Tensor, return_aux: bool = False, return_rand_state: bool = False,
 		tokens: torch.Tensor | None = None,
+		lp_targets: torch.Tensor | None = None,
+		lp_valid: torch.Tensor | None = None,
+		lp_tokens: torch.Tensor | None = None,
 	):
 		h = h0
 		mask = (
 			sliding_causal_mask(h0.shape[1], self.core_window, h0.device)
-			if (self.core_window > 0 and h0.shape[1] > self.core_window) else None
+			if (0 < self.core_window < h0.shape[1]) else None
 		)
 		rt = None if self.bypass_router else self.router
 		sm = None if self.bypass_pkm else self.static_memory
 		cm = None if self.bypass_context_memory else self.context_memory
+		lp = None if self.bypass_latent_predictor else self.latent_predictor
+		eff_lp = self._eff_lp_loop()
+		lp_preds = None
 
 		ps = [] if rt is not None else None
 		is_ouro = (rt is not None) and (self.router_mode == "ouro")
@@ -184,10 +203,18 @@ class LoopedCore(nn.Module):
 					res = self._loop_step(h, h0, step_e, mask, use_ctx, use_res_router, surv, is_first, r)
 					if use_res_router:
 						h, w = res
+						if r == eff_lp:
+							lp_p = lp.rollout(h)
+							if lp.feedback:
+								h = h + w.unsqueeze(-1).to(h.dtype) * (lp.inject(h, lp_p) - h)
 						surv = w
 						ps.append(w)
 					else:
 						h = res
+						if r == eff_lp:
+							lp_p = lp.rollout(h)
+							if lp.feedback:
+								h = lp.inject(h, lp_p)
 						if is_act:
 							ps.append(surv)
 							if is_last:
@@ -197,7 +224,7 @@ class LoopedCore(nn.Module):
 								h_acc = h_acc + (surv - next_surv).unsqueeze(-1) * h.float()
 								surv = next_surv
 				continue
-			if no_grad_cut > 0 and r == no_grad_cut:
+			if 0 < no_grad_cut == r:
 				h = h.detach()
 				h0 = h0.detach()
 				if surv is not None:
@@ -222,6 +249,10 @@ class LoopedCore(nn.Module):
 					h_blk = self._block(z, mask, loop_idx=r)
 				delta = h_blk - z
 				h = torch.where(active.unsqueeze(-1), h + delta, h)
+				if r == eff_lp:
+					lp_preds = lp.rollout(h)
+					if lp.feedback:
+						h = torch.where(active.unsqueeze(-1), lp.inject(h, lp_preds), h)
 				if is_act:
 					if is_last:
 						h_out = torch.where(active.unsqueeze(-1), h, h_out)
@@ -241,10 +272,18 @@ class LoopedCore(nn.Module):
 					res = self._loop_step(h, h0, step_e, mask, use_ctx, use_res_router, surv, is_first, r)
 				if use_res_router:
 					h, w = res
+					if r == eff_lp:
+						lp_preds = lp.rollout(h)
+						if lp.feedback:
+							h = h + w.unsqueeze(-1).to(h.dtype) * (lp.inject(h, lp_preds) - h)
 					surv = w
 					ps.append(w)
 				else:
 					h = res
+					if r == eff_lp:
+						lp_preds = lp.rollout(h)
+						if lp.feedback:
+							h = lp.inject(h, lp_preds)
 					if is_act:
 						ps.append(surv)
 						if is_last:
@@ -272,7 +311,7 @@ class LoopedCore(nn.Module):
 				u = torch.rand_like(q_stack).clamp(1e-6, 1.0 - 1e-6)
 				gumbel = -torch.log(-torch.log(u))
 				r_star = (q_stack.clamp(min=1e-7).log() + gumbel).argmax(dim=0)  # [B, C]
-				oh = F.one_hot(r_star, num_classes=q_stack.shape[0]).permute(2, 0, 1).to(q_stack.dtype)
+				oh = one_hot(r_star, num_classes=q_stack.shape[0]).permute(2, 0, 1).to(q_stack.dtype)
 				z_st = oh + (q_stack - q_stack.detach())
 				h = (z_st.unsqueeze(-1) * h_stack.float()).sum(dim=0).to(h0.dtype)
 				if return_rand_state:
@@ -291,6 +330,16 @@ class LoopedCore(nn.Module):
 				out, pkm_aux = sm(out, return_aux=True)
 			else:
 				out = sm(out)
+		if eff_lp == -1:
+			if no_grad_cut >= self.active_loops:
+				with torch.no_grad():
+					lp_p = lp.rollout(out)
+					if lp.feedback:
+						out = lp.inject(out, lp_p)
+			else:
+				lp_preds = lp.rollout(out)
+				if lp.feedback:
+					out = lp.inject(out, lp_preds)
 		if rt is not None and no_grad_cut < self.active_loops:
 			if is_ouro and not hard_exit and q_list:
 				aux = rt.compute_ponder_kl(q_list, valid_mask=valid_mask)
@@ -300,6 +349,16 @@ class LoopedCore(nn.Module):
 			aux = None
 		if pkm_aux is not None:
 			aux = pkm_aux if aux is None else (aux + pkm_aux)
+		if (
+			return_aux
+			and lp is not None
+			and lp_preds is not None
+			and lp_targets is not None
+			and no_grad_cut < self.active_loops
+			and lp.loss_weight > 0.0
+		):
+			lp_aux = lp.compute_loss(lp_preds, lp_targets, lp_valid, patch_tokens=lp_tokens)
+			aux = lp_aux if aux is None else (aux + lp_aux)
 		if return_rand_state:
 			return out, aux, h_rand
 		if return_aux:
@@ -378,7 +437,7 @@ class LoopedCore(nn.Module):
 		pos = cache.concept_pos
 		window = self.core_window
 		mask = None
-		if K > 1 and (pos > 0 or (window > 0 and K > window)):
+		if K > 1 and (pos > 0 or (0 < window < K)):
 			kv_start = max(0, pos - window + 1) if window > 0 else 0
 			mask = chunk_causal_mask(K, pos + K - kv_start, pos, kv_start, window, h0.device)
 
@@ -386,6 +445,8 @@ class LoopedCore(nn.Module):
 		rt = None if self.bypass_router else self.router
 		sm = None if self.bypass_pkm else self.static_memory
 		cm = None if self.bypass_context_memory else self.context_memory
+		lp = None if self.bypass_latent_predictor else self.latent_predictor
+		eff_lp = self._eff_lp_loop()
 		hard_exit = (rt is not None) and (not self.training) and (rt.threshold > 0.0)
 		is_act = (rt is not None) and (self.router_mode == "ouro")
 		active = torch.ones(h0.shape[:2], device=h0.device, dtype=torch.bool) if hard_exit else None
@@ -428,6 +489,10 @@ class LoopedCore(nn.Module):
 
 			if hard_exit:
 				h = torch.where(active.unsqueeze(-1), h + delta, h)
+				if r == eff_lp:
+					lp_p = lp.rollout(h)
+					if lp.feedback:
+						h = torch.where(active.unsqueeze(-1), lp.inject(h, lp_p), h)
 				if is_act:
 					if is_last:
 						h_out = torch.where(active.unsqueeze(-1), h, h_out)
@@ -439,6 +504,8 @@ class LoopedCore(nn.Module):
 						active = next_active
 			elif is_act:
 				h = h + delta
+				if r == eff_lp and lp.feedback:
+					h = lp.inject(h, lp.rollout(h))
 				if is_last:
 					h_acc = h_acc + surv.unsqueeze(-1) * h.float()
 				else:
@@ -449,8 +516,12 @@ class LoopedCore(nn.Module):
 				w = surv if is_first else (surv * rt(z))
 				surv = w
 				h = h + w.unsqueeze(-1).to(h.dtype) * delta
+				if r == eff_lp and lp.feedback:
+					h = h + w.unsqueeze(-1).to(h.dtype) * (lp.inject(h, lp.rollout(h)) - h)
 			else:
 				h = h + delta
+				if r == eff_lp and lp.feedback:
+					h = lp.inject(h, lp.rollout(h))
 
 		self._last_cached_loops = loops_executed
 		if is_act:
@@ -462,6 +533,8 @@ class LoopedCore(nn.Module):
 				out = sm.forward_cached(out, tokens, cache)
 			else:
 				out = sm(out)
+		if eff_lp == -1 and lp.feedback:
+			out = lp.inject(out, lp.rollout(out))
 
 		cache.concept_pos = pos + K
 		return out

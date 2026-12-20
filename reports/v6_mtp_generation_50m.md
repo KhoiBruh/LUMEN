@@ -22,7 +22,7 @@ LUMEN là mô hình ngôn ngữ mức **byte thô** (không dùng BPE tokenizer)
    - Tái sử dụng hoàn toàn `encoder.embed`, `decoder.norm`, và `decoder.lm_head`; chi phí tham số chỉ **1.12M** (2.2% tổng 50.33M khi đặt `mtp_hidden_mult = 0.75` và điều chỉnh `d_core = 768` để giữ đúng ngân sách 50M).
    - Loss huấn luyện phụ có trọng số `mtp_loss_weight = 0.25`, vừa tạo đầu dự đoán đa-byte cho suy luận, vừa đóng vai trò tín hiệu giám sát nhìn trước đa bước (dense lookahead supervision) cho toàn mạng.
 
-2. **Snapshot / Restore Zero-Copy trên toàn bộ trạng thái Cache ([lumen/modules/core.py](../lumen/modules/core.py), [lumen/modules/patching.py](../lumen/modules/patching.py), [lumen/model.py](../lumen/model.py)):**
+2. **Snapshot / Restore Zero-Copy trên toàn bộ trạng thái Cache ([lumen/modules/core.py](../lumen/modules/core.py), [lumen/modules/patching.py](../lumen/modules/patcher.py), [lumen/model.py](../lumen/model.py)):**
    - Bổ sung `.snapshot()` / `.restore()` cho `LumenCache`, `CoreCache` (trạng thái ma trận DeltaNet `S`, `ctx_mem_state`, `slots`, `mem_slots`, `concept_pos`), `EntropyPatcherCache`, `BaselineCache`, và KV-cache của Encoder/Decoder.
    - Đảm bảo rollback hoàn toàn chính xác tuyệt đối khi byte draft bị bác bỏ (kiểm chứng bằng unit test `test_cache_snapshot_and_restore_exact`).
 
@@ -34,7 +34,7 @@ LUMEN là mô hình ngôn ngữ mức **byte thô** (không dùng BPE tokenizer)
      4. Với **Stochastic (`T > 0`, `top_k`, `top_p`)**: dùng thuật toán **Leviathan rejection sampling** với phân phối dư $\text{norm}(\max(0, p - q))$, giữ nguyên chính xác 100% phân phối mẫu mục tiêu.
    - Tối ưu **Deferred Rollback**: khi bị reject sớm ở vị trí $a < K$, chỉ cần lùi cache về mốc snapshot đầu vòng và đưa phần byte đã được chấp nhận vào hàng đợi `pending` cho lần verify tiếp theo — loại bỏ hoàn toàn bước re-prefill thừa (kèm giới hạn `len(pending) >= 16` để tránh tích tụ).
 
-4. **Đường dẫn nhanh $K \le 4$ cho DeltaNet & `ContextMemory` ([lumen/modules/common.py](../lumen/modules/common.py), [lumen/modules/stubs.py](../lumen/modules/stubs.py)):**
+4. **Đường dẫn nhanh $K \le 4$ cho DeltaNet & `ContextMemory` ([lumen/modules/common.py](../lumen/modules/common.py), [lumen/modules/memory.py](../lumen/modules/memory.py)):**
    - Trong lúc verify gói $K+1 = 6$ byte, `EntropyPatcher` chỉ tạo ra 1–3 concept mới. Trước đây nhánh chunked của `FastWeightCrossRead` và `ContextMemory` vẫn đệm (pad) lên khối $L_c = 64$, chạy `torch.linalg.solve_triangular` kích thước $64 \times 64$ và gọi `.tolist()` gây đồng bộ GPU→CPU.
    - Bổ sung đường dẫn nhanh tuần tự không pad, không sync cho $K \le 4$ concept khi suy luận, rút ngắn trực tiếp độ trễ verify trên A100.
 

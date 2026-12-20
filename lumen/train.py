@@ -316,6 +316,13 @@ def main():
 		log.writerow(["step", "bytes", "flops", "train_bpb", "val_bpb", "lr_mult", "sec"])
 
 	use_mtp = mc.model_type == "lumen" and mc.mtp_steps > 0 and mc.mtp_loss_weight > 0.0 and tc.train_mode != "knowledge_fill"
+	use_lp = (
+		mc.model_type == "lumen"
+		and mc.use_latent_predictor
+		and not mc.bypass_latent_predictor
+		and mc.lp_loss_weight > 0.0
+		and tc.train_mode != "knowledge_fill"
+	)
 	need_aux = (
 		mc.model_type == "lumen"
 		and (
@@ -326,6 +333,7 @@ def main():
 				and mc.pkm_balance_weight > 0.0
 			)
 			or use_mtp
+			or use_lp
 		)
 	)
 	bytes_per_step = tc.batch_size * tc.grad_accum * tc.seq_len
@@ -353,18 +361,21 @@ def main():
 			sm = getattr(getattr(model, "core", None), "static_memory", None)
 			cm = getattr(getattr(model, "core", None), "context_memory", None)
 			rt = getattr(getattr(model, "core", None), "router", None)
+			lp = getattr(getattr(model, "core", None), "latent_predictor", None)
 			if getattr(getattr(model, "core", None), "bypass_pkm", False):
 				sm = None
 			if getattr(getattr(model, "core", None), "bypass_context_memory", False):
 				cm = None
 			if getattr(getattr(model, "core", None), "bypass_router", False):
 				rt = None
+			if getattr(getattr(model, "core", None), "bypass_latent_predictor", False):
+				lp = None
 			pt = getattr(model, "patcher", None)
 			has_pt_stats = pt is not None and hasattr(pt, "health_stats")
-			if sm is not None or cm is not None or rt is not None or has_pt_stats:
+			if sm is not None or cm is not None or rt is not None or has_pt_stats or lp is not None:
 				xv, _, _ = _unpack_batch(val_s.batch(device))
 				with torch.no_grad():
-					model(xv)
+					model(xv, return_aux=(lp is not None and lp.loss_weight > 0.0))
 			if has_pt_stats:
 				ps = pt.health_stats()
 				if ps:
@@ -426,6 +437,18 @@ def main():
 					if tb:
 						for k, v in rs.items():
 							tb.add_scalar(f"mor/{k}", v, step)
+			if lp is not None:
+				lps = lp.health_stats()
+				if lps:
+					extra = f" alpha {lps['alpha_mean']:.3f}" if "alpha_mean" in lps and mc.lp_feedback else ""
+					print(
+						f"  [lp] loss {lps['lp_loss']:.4f} acc@1 {lps['acc_m1'] * 100:.1f}% "
+						f"acc@{mc.lp_steps} {lps['acc_mlast'] * 100:.1f}% "
+						f"cos@1 {lps['cos_m1']:.3f} gate_rms {lps['gate_rms']:.3f}{extra}"
+					)
+					if tb:
+						for k, v in lps.items():
+							tb.add_scalar(f"lp/{k}", v, step)
 
 			if tb:
 				tb.add_scalar("val/bpb", val, step)

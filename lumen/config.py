@@ -92,6 +92,19 @@ class ModelConfig:
 	router_threshold: float = 0.0  # 0 = soft routing in eval; >0 = hard early exit tau in eval/inference
 	ouro_kl_weight: float = 1e-2  # PonderNet KL(q || Geometric(1/target_depth)) weight
 	ouro_aux_weight: float = 0.25  # Ouro standalone random-loop decoder CE auxiliary loss weight (0 = off)
+	# LatentPredictor auxiliary reasoning sub-core (multi-concept lookahead in d_core, 0 KV-cache overhead)
+	use_latent_predictor: bool = False
+	lp_steps: int = 3  # M >= 1 future concepts to predict (i+1 .. i+M)
+	lp_loss_weight: float = 0.05  # auxiliary InfoNCE loss weight
+	lp_hidden_mult: float = 1.0  # SwiGLU hidden multiplier inside shared rollout cell
+	lp_hook_loop: int = 1  # loop index r in 0..n_loops-1 (-1 = post-core after out_norm)
+	lp_feedback: bool = True  # True: inject folded foresight onto latent bus; False: aux head only
+	lp_detach_feedback: bool = True  # detach rollout preds before folding back so LM-CE trains only fusion/gate
+	lp_gate_init: float = 0.05  # quiet initial residual scale on foresight injection
+	lp_mask_false_neg: bool = True  # mask duplicate lexical patch tokens in InfoNCE negatives
+	lp_temp: float = 0.1  # InfoNCE temperature tau
+	lp_decay: float = 0.5  # geometric horizon discount gamma^(m-1) across m=1..M
+	bypass_latent_predictor: bool = False  # fast-stage bypass keeping weights in checkpoint
 
 	# Baseline (dense causal byte transformer)
 	d_model: int = 256

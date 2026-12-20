@@ -10,11 +10,10 @@ Adapted to LUMEN's tokenizer-free byte/patch bus:
 """
 from __future__ import annotations
 
-import math
-
 import torch
-import torch.nn as nn
-import torch.nn.functional as F
+from torch import compiler, Generator, Tensor
+from torch.nn import init, Conv1d, Embedding, Module, Linear
+from torch.nn.functional import silu, pad as padding
 
 from .common import GatedResidual, RMSNorm
 
@@ -45,12 +44,12 @@ def _next_prime(start: int, seen: set[int]) -> int:
 
 
 def compute_patch_tokens(
-	x: torch.Tensor,
-	patch_ids: torch.Tensor,
+	x: Tensor,
+	patch_ids: Tensor,
 	num_concepts: int,
 	max_patch_size: int,
 	lowercase: bool = True,
-) -> torch.Tensor:
+) -> Tensor:
 	"""Hash raw bytes per patch -> deterministic pseudo-token IDs [B, C] (0 = padding).
 
 	Strictly causal: token for patch i depends only on bytes belonging to patch i.
@@ -91,7 +90,7 @@ def compute_patch_tokens(
 	return torch.where(counts > 0, h + 1, torch.zeros_like(h))
 
 
-def patch_token_from_bytes(x_bytes: torch.Tensor, max_patch_size: int, lowercase: bool = True) -> torch.Tensor:
+def patch_token_from_bytes(x_bytes: Tensor, max_patch_size: int, lowercase: bool = True) -> Tensor:
 	"""Token IDs [B] for a batch of single patches whose raw bytes are given [B, L_p]."""
 	B, L = x_bytes.shape
 	pids = torch.zeros((B, L), device=x_bytes.device, dtype=torch.long)
@@ -99,8 +98,8 @@ def patch_token_from_bytes(x_bytes: torch.Tensor, max_patch_size: int, lowercase
 
 
 def compute_fixed_chunk_tokens(
-	x_bytes: torch.Tensor, patch_size: int, max_patch_size: int, lowercase: bool = True
-) -> torch.Tensor:
+	x_bytes: Tensor, patch_size: int, max_patch_size: int, lowercase: bool = True
+) -> Tensor:
 	"""Tokens [B, K] for a contiguous segment of K fixed-size patches."""
 	B, T = x_bytes.shape
 	assert T % patch_size == 0
@@ -109,7 +108,7 @@ def compute_fixed_chunk_tokens(
 	return compute_patch_tokens(x_bytes, pids, K, max_patch_size, lowercase)
 
 
-class EngramMemory(nn.Module):
+class EngramMemory(Module):
 	"""Static N-gram lookup memory with context-aware gating and causal short conv."""
 
 	def __init__(self, cfg):
@@ -156,17 +155,17 @@ class EngramMemory(nn.Module):
 		# Odd multiplicative-XOR hash multipliers shared across orders.
 		# Bound to 31 bits so token (<= 2^31-1) * multiplier stays inside int64 without overflow.
 		seed = int(getattr(cfg, "engram_seed", 0))
-		gen = torch.Generator()
+		gen = Generator()
 		gen.manual_seed(seed)
 		mul = torch.randint(0, 1 << 30, (self.max_order,), generator=gen, dtype=torch.long) * 2 + 1
 		self.register_buffer("multipliers", mul, persistent=False)
 
-		self.embedding = nn.Embedding(total_rows, self.head_dim, sparse=self.sparse)
+		self.embedding = Embedding(total_rows, self.head_dim, sparse=self.sparse)
 		self.reset_embedding_()
 
 		self.query_norm = RMSNorm(d)
-		self.key_proj = nn.Linear(self.embed_dim, d, bias=True)
-		self.value_proj = nn.Linear(self.embed_dim, d, bias=True)
+		self.key_proj = Linear(self.embed_dim, d, bias=True)
+		self.value_proj = Linear(self.embed_dim, d, bias=True)
 		self.key_norm = RMSNorm(d)
 		self.conv_norm = RMSNorm(d)
 		self.conv_kernel = int(getattr(cfg, "engram_kernel_size", 4))
@@ -174,11 +173,11 @@ class EngramMemory(nn.Module):
 		dilation = int(getattr(cfg, "engram_dilation", 0))
 		self.conv_dilation = dilation if dilation > 0 else self.max_order
 		self.conv_buf_len = (self.conv_kernel - 1) * self.conv_dilation
-		self.conv = nn.Conv1d(
+		self.conv = Conv1d(
 			d, d, kernel_size=self.conv_kernel, groups=d, bias=False, dilation=self.conv_dilation
 		)
-		nn.init.normal_(self.conv.weight, std=0.02)
-		self.gated = GatedResidual(d, init=cfg.memory_gate_init)
+		init.normal_(self.conv.weight, std=0.02)
+		self.gated = GatedResidual(d, initial=cfg.memory_gate_init)
 		self.gate_scale = d ** -0.5
 
 		self.register_buffer("slot_counts", torch.zeros(total_rows), persistent=False)
@@ -186,9 +185,9 @@ class EngramMemory(nn.Module):
 		self.register_buffer("_gate_count", torch.zeros(()), persistent=False)
 
 	def reset_embedding_(self) -> None:
-		nn.init.normal_(self.embedding.weight, std=0.02)
+		init.normal_(self.embedding.weight, std=0.02)
 
-	def _flat_hash_indices(self, tokens: torch.Tensor, hist: torch.Tensor) -> torch.Tensor:
+	def _flat_hash_indices(self, tokens: Tensor, hist: Tensor) -> Tensor:
 		"""tokens [B, L], hist [B, max_order-1] -> flat table row indices [B, L, H_total]."""
 		B, L = tokens.shape
 		h = self.max_order - 1
@@ -210,23 +209,23 @@ class EngramMemory(nn.Module):
 				idxs.append(torch.remainder(mix, mod) + off)
 		return torch.stack(idxs, dim=-1)
 
-	@torch.compiler.disable
-	def _embedding_lookup(self, flat_idx: torch.Tensor) -> torch.Tensor:
+	@compiler.disable
+	def _embedding_lookup(self, flat_idx: Tensor) -> Tensor:
 		return self.embedding(flat_idx)
 
-	def _lookup(self, idx: torch.Tensor) -> torch.Tensor:
+	def _lookup(self, idx: Tensor) -> Tensor:
 		B, L, _ = idx.shape
 		flat = idx.reshape(-1)
 		if self.sparse:
 			emb = self._embedding_lookup(flat)
 		else:
 			emb = self.embedding(flat)
-		if not torch.compiler.is_compiling():
+		if not compiler.is_compiling():
 			with torch.no_grad():
 				self.slot_counts.index_add_(0, flat, torch.ones_like(flat, dtype=self.slot_counts.dtype))
 		return emb.reshape(B, L, self.n_heads_total * self.head_dim)
 
-	def _fuse(self, z: torch.Tensor, emb: torch.Tensor, cache=None) -> torch.Tensor:
+	def _fuse(self, z: Tensor, emb: Tensor, cache=None) -> Tensor:
 		B, L, _ = z.shape
 		emb = emb.to(z.dtype)
 		value = self.value_proj(emb)
@@ -238,7 +237,7 @@ class EngramMemory(nn.Module):
 		gate_logits = gate_logits.abs().clamp_min(1e-6).sqrt() * gate_logits.sign()
 		gate = torch.sigmoid(gate_logits)
 		gated = gate.to(value.dtype) * value
-		if not torch.compiler.is_compiling():
+		if not compiler.is_compiling():
 			with torch.no_grad():
 				self._gate_sum.add_(gate.detach().float().sum())
 				self._gate_count.add_(gate.numel())
@@ -255,14 +254,14 @@ class EngramMemory(nn.Module):
 				cache.engram_conv_buf = seq[:, -pad:].detach()
 		else:
 			if pad > 0:
-				xp = F.pad(xn.transpose(1, 2), (pad, 0))
+				xp = padding(xn.transpose(1, 2), (pad, 0))
 				y_conv = self.conv(xp).transpose(1, 2)
 			else:
 				y_conv = self.conv(xn.transpose(1, 2)).transpose(1, 2)
-		y = gated + F.silu(y_conv)
+		y = gated + silu(y_conv)
 		return self.gated(z, y)
 
-	def forward(self, z: torch.Tensor, tokens: torch.Tensor, return_aux: bool = False):
+	def forward(self, z: Tensor, tokens: Tensor, return_aux: bool = False):
 		"""z [B, C, D], tokens [B, C] patch pseudo-token IDs -> z with Engram residual."""
 		if tokens is None:
 			raise ValueError("EngramMemory requires per-patch tokens")
@@ -275,7 +274,7 @@ class EngramMemory(nn.Module):
 			return out, None
 		return out
 
-	def forward_cached(self, z: torch.Tensor, tokens: torch.Tensor, cache) -> torch.Tensor:
+	def forward_cached(self, z: Tensor, tokens: Tensor, cache) -> Tensor:
 		"""Incremental Engram fusion updating n-gram history + conv state in CoreCache."""
 		if tokens is None:
 			raise ValueError("EngramMemory requires per-patch tokens")

@@ -2,13 +2,15 @@
 from __future__ import annotations
 
 import torch
-import torch.nn as nn
-import torch.nn.functional as F
+from torch import compiler
+from torch import Tensor
+from torch.nn import init, Parameter, Module, Linear, EmbeddingBag
+from torch.nn.functional import logsigmoid, normalize, rms_norm, pad as padding
 
 from .common import GatedResidual, RMSNorm
 
 
-class StaticMemory(nn.Module):
+class StaticMemory(Module):
 	"""Product-Key Memory (stage 2). forward(z [B,C,D]) -> z with gated residual.
 
 	Per head: query RMSNormed (+ optional training jitter), split in two halves scored
@@ -30,15 +32,15 @@ class StaticMemory(nn.Module):
 		self.query_noise = float(getattr(cfg, "pkm_query_noise", 0.0))
 		self.balance_weight = float(getattr(cfg, "pkm_balance_weight", 0.0))
 		self.q_norm = RMSNorm(self.dh)
-		self.pkm_keys1 = nn.Parameter(torch.randn(h, self.n, self.dsub) * 0.1)
-		self.pkm_keys2 = nn.Parameter(torch.randn(h, self.n, self.dsub) * 0.1)
-		self.pkm_values = nn.EmbeddingBag(h * self.n_slots, self.dh, mode="sum", sparse=self.sparse)
-		nn.init.normal_(self.pkm_values.weight, std=0.02)
-		self.gated = GatedResidual(d, init=cfg.memory_gate_init)
+		self.pkm_keys1 = Parameter(torch.randn(h, self.n, self.dsub) * 0.1)
+		self.pkm_keys2 = Parameter(torch.randn(h, self.n, self.dsub) * 0.1)
+		self.pkm_values = EmbeddingBag(h * self.n_slots, self.dh, mode="sum", sparse=self.sparse)
+		init.normal_(self.pkm_values.weight, std=0.02)
+		self.gated = GatedResidual(d, initial=cfg.memory_gate_init)
 		self.register_buffer("slot_counts", torch.zeros(h * self.n_slots))
 
-	@torch.compiler.disable
-	def _sparse_bag_lookup(self, global_slot: torch.Tensor, w_flat: torch.Tensor) -> torch.Tensor:
+	@compiler.disable
+	def _sparse_bag_lookup(self, global_slot: Tensor, w_flat: Tensor) -> Tensor:
 		"""Run sparse EmbeddingBag outside Inductor so sparse COO grads bypass Inductor post-grad passes."""
 		return self.pkm_values(global_slot, per_sample_weights=w_flat)
 
@@ -65,7 +67,7 @@ class StaticMemory(nn.Module):
 			bag_out = self.pkm_values(global_slot, per_sample_weights=w_flat)
 		out = bag_out.view(B, C, D).to(z.dtype)
 
-		if not torch.compiler.is_compiling():
+		if not compiler.is_compiling():
 			with torch.no_grad():
 				flat = global_slot.reshape(-1)
 				self.slot_counts.index_add_(0, flat, torch.ones_like(flat, dtype=self.slot_counts.dtype))
@@ -101,7 +103,7 @@ class StaticMemory(nn.Module):
 		self.slot_counts.zero_()
 
 
-class ContextMemory(nn.Module):
+class ContextMemory(Module):
 	"""Chunk-wise Gated DeltaNet fast weights (stage 3).
 
 	Maintains a per-head linear fast-weight matrix W_fast [B, H, dh, dh].
@@ -123,38 +125,38 @@ class ContextMemory(nn.Module):
 
 		# 2D projections -> Muon; decay/strength/gate -> AdamW (see lumen/optim.py).
 		self.write_norm = RMSNorm(d)
-		self.w_q = nn.Linear(d, d, bias=False)
-		self.w_k = nn.Linear(d, d, bias=False)
-		self.w_v = nn.Linear(d, d, bias=False)
-		self.w_o = nn.Linear(d, d, bias=False)
-		self.decay_proj = nn.Linear(d, h, bias=True)
-		self.strength_proj = nn.Linear(d, h, bias=True)
+		self.w_q = Linear(d, d, bias=False)
+		self.w_k = Linear(d, d, bias=False)
+		self.w_v = Linear(d, d, bias=False)
+		self.w_o = Linear(d, d, bias=False)
+		self.decay_proj = Linear(d, h, bias=True)
+		self.strength_proj = Linear(d, h, bias=True)
 		# Per-concept decay needs higher initial retention (~0.982/concept) than chunk-level (~0.88/64 concepts).
-		nn.init.constant_(self.decay_proj.bias, 4.0 if self.intra_chunk else 2.0)
-		nn.init.constant_(self.strength_proj.bias, -1.0)  # sigmoid(-1) ~ 0.27 write strength
-		self.gated = GatedResidual(d, init=cfg.memory_gate_init)
+		init.constant_(self.decay_proj.bias, 4.0 if self.intra_chunk else 2.0)
+		init.constant_(self.strength_proj.bias, -1.0)  # sigmoid(-1) ~ 0.27 write strength
+		self.gated = GatedResidual(d, initial=cfg.memory_gate_init)
 
 		# Lightweight health stats (updated outside torch.compile).
 		self._last_stats: dict[str, float] = {}
 
-	def init_state(self, batch_size: int, device, dtype=torch.float32) -> torch.Tensor:
-		return torch.zeros(batch_size, self.h, self.dh, self.dh, device=device, dtype=torch.float32)
+	def init_state(self, batch_size: int, device, dtype=torch.float32) -> Tensor:
+		return torch.zeros(batch_size, self.h, self.dh, self.dh, device=device, dtype=dtype)
 
-	def read(self, z: torch.Tensor, state: torch.Tensor) -> torch.Tensor:
+	def read(self, z: Tensor, state: Tensor) -> Tensor:
 		B, Lc, D = z.shape
 		q = self.w_q(z).view(B, Lc, self.h, self.dh).transpose(1, 2).float()
-		q = F.normalize(q, p=2, dim=-1, eps=1e-6)
+		q = normalize(q, p=2, dim=-1, eps=1e-6)
 		y = torch.matmul(q, state.float())  # [B, H, Lc, dh]
 		out = self.w_o(y.transpose(1, 2).reshape(B, Lc, D).to(z.dtype))
 		return self.gated(z, out)
 
-	def write(self, h: torch.Tensor, state: torch.Tensor) -> torch.Tensor:
+	def write(self, h: Tensor, state: Tensor) -> Tensor:
 		B, Lc, _ = h.shape
 		hn = self.write_norm(h)
 		k = self.w_k(hn).view(B, Lc, self.h, self.dh).transpose(1, 2).float()
-		k = F.normalize(k, p=2, dim=-1, eps=1e-6)
+		k = normalize(k, p=2, dim=-1, eps=1e-6)
 		v = self.w_v(hn).view(B, Lc, self.h, self.dh).transpose(1, 2).float()
-		v = F.rms_norm(v, (self.dh,), eps=1e-6)
+		v = rms_norm(v, (self.dh,), eps=1e-6)
 
 		# Soft-capped logits in [-4, 4] prevent sigmoid saturation / head collapse.
 		alpha_logits = 4.0 * torch.tanh(self.decay_proj(hn.mean(dim=1)).float() / 4.0)
@@ -174,7 +176,7 @@ class ContextMemory(nn.Module):
 		u_eff = torch.linalg.solve_triangular(M, rhs, upper=False, unitriangular=True)
 		s_new = s0 + torch.matmul(k.transpose(-1, -2), u_eff)
 
-		if not torch.compiler.is_compiling():
+		if not compiler.is_compiling():
 			with torch.no_grad():
 				self._last_stats = dict(
 					state_norm=float(s_new.norm(dim=(-2, -1)).mean()),
@@ -185,7 +187,7 @@ class ContextMemory(nn.Module):
 
 		return s_new
 
-	def forward_with_state(self, z: torch.Tensor, init_state: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+	def forward_with_state(self, z: Tensor, init_state: Tensor | None = None) -> tuple[Tensor, Tensor]:
 		"""Exact per-concept Gated DeltaNet with intra-chunk + inter-chunk causality (zero blind spot).
 
 		Recurrence: S_t = alpha_t * (I - beta_t k_t^T k_t) S_{t-1} + beta_t k_t^T v_t
@@ -196,11 +198,11 @@ class ContextMemory(nn.Module):
 		state = self.init_state(B, z.device) if init_state is None else init_state.float()
 
 		if C <= 4 and not self.training:
-			q_all = F.normalize(self.w_q(z).view(B, C, self.h, self.dh).transpose(1, 2).float(), p=2, dim=-1, eps=1e-6)
+			q_all = normalize(self.w_q(z).view(B, C, self.h, self.dh).transpose(1, 2).float(), p=2, dim=-1, eps=1e-6)
 			hn = self.write_norm(z)
-			k_all = F.normalize(self.w_k(hn).view(B, C, self.h, self.dh).transpose(1, 2).float(), p=2, dim=-1, eps=1e-6)
-			v_all = F.rms_norm(self.w_v(hn).view(B, C, self.h, self.dh).transpose(1, 2).float(), (self.dh,), eps=1e-6)
-			alpha_all = torch.exp(F.logsigmoid(8.0 * torch.tanh(self.decay_proj(hn).float() / 8.0))).transpose(1, 2).unsqueeze(-1)
+			k_all = normalize(self.w_k(hn).view(B, C, self.h, self.dh).transpose(1, 2).float(), p=2, dim=-1, eps=1e-6)
+			v_all = rms_norm(self.w_v(hn).view(B, C, self.h, self.dh).transpose(1, 2).float(), (self.dh,), eps=1e-6)
+			alpha_all = torch.exp(logsigmoid(8.0 * torch.tanh(self.decay_proj(hn).float() / 8.0))).transpose(1, 2).unsqueeze(-1)
 			beta_all = torch.sigmoid(4.0 * torch.tanh(self.strength_proj(hn).float() / 4.0)).transpose(1, 2).unsqueeze(-1)
 			ys = []
 			for i in range(C):
@@ -219,24 +221,24 @@ class ContextMemory(nn.Module):
 		C_pad = C + pad
 		M = C_pad // Lc
 
-		q_raw = F.normalize(self.w_q(z).view(B, C, self.h, self.dh).float(), p=2, dim=-1, eps=1e-6)
+		q_raw = normalize(self.w_q(z).view(B, C, self.h, self.dh).float(), p=2, dim=-1, eps=1e-6)
 		hn = self.write_norm(z)
-		k_raw = F.normalize(self.w_k(hn).view(B, C, self.h, self.dh).float(), p=2, dim=-1, eps=1e-6)
-		v_raw = F.rms_norm(self.w_v(hn).view(B, C, self.h, self.dh).float(), (self.dh,), eps=1e-6)
+		k_raw = normalize(self.w_k(hn).view(B, C, self.h, self.dh).float(), p=2, dim=-1, eps=1e-6)
+		v_raw = rms_norm(self.w_v(hn).view(B, C, self.h, self.dh).float(), (self.dh,), eps=1e-6)
 
 		# Softcap 8.0 lets per-concept alpha reach sigmoid(8)=0.99966 (half-life ~2000 concepts / ~8k bytes).
 		alpha_logits = 8.0 * torch.tanh(self.decay_proj(hn).float() / 8.0)  # [B, C, H]
 		beta_logits = 4.0 * torch.tanh(self.strength_proj(hn).float() / 4.0)  # [B, C, H]
-		log_alpha_raw = F.logsigmoid(alpha_logits)
+		log_alpha_raw = logsigmoid(alpha_logits)
 		beta_raw = torch.sigmoid(beta_logits)
 
 		if pad:
-			q_raw = F.pad(q_raw, (0, 0, 0, 0, 0, pad))
-			k_raw = F.pad(k_raw, (0, 0, 0, 0, 0, pad))
-			v_raw = F.pad(v_raw, (0, 0, 0, 0, 0, pad))
+			q_raw = padding(q_raw, (0, 0, 0, 0, 0, pad))
+			k_raw = padding(k_raw, (0, 0, 0, 0, 0, pad))
+			v_raw = padding(v_raw, (0, 0, 0, 0, 0, pad))
 			# Padded steps have log_alpha=0 (alpha=1), beta=0 -> exact identity state update!
-			log_alpha_raw = F.pad(log_alpha_raw, (0, 0, 0, pad))
-			beta_raw = F.pad(beta_raw, (0, 0, 0, pad))
+			log_alpha_raw = padding(log_alpha_raw, (0, 0, 0, pad))
+			beta_raw = padding(beta_raw, (0, 0, 0, pad))
 
 		q = q_raw.view(B, M, Lc, self.h, self.dh).permute(0, 1, 3, 2, 4)  # [B, M, H, Lc, dh]
 		k = k_raw.view(B, M, Lc, self.h, self.dh).permute(0, 1, 3, 2, 4)
@@ -275,7 +277,7 @@ class ContextMemory(nn.Module):
 			outs.append(y_inter + y_intra)
 			state = state * exp_g_last[:, j] + torch.matmul(k_end[:, j].transpose(-1, -2), u_eff)
 
-		if not torch.compiler.is_compiling():
+		if not compiler.is_compiling():
 			with torch.no_grad():
 				self._last_stats = dict(
 					state_norm=float(state.norm(dim=(-2, -1)).mean()),
@@ -287,7 +289,7 @@ class ContextMemory(nn.Module):
 		y = torch.stack(outs, dim=1).permute(0, 1, 3, 2, 4).reshape(B, C_pad, D)[:, :C].to(z.dtype)
 		return self.gated(z, self.w_o(y)), state
 
-	def forward(self, z: torch.Tensor) -> torch.Tensor:
+	def forward(self, z: Tensor) -> Tensor:
 		"""Batched chunk-parallel Gated DeltaNet over full concept sequence [B, C, D].
 
 		When intra_chunk=True: exact per-concept Gated DeltaNet (zero blind spot).
@@ -300,11 +302,11 @@ class ContextMemory(nn.Module):
 		B, C, D = z.shape
 		Lc = self.chunk_size
 		pad = (-C) % Lc
-		z_pad = F.pad(z, (0, 0, 0, pad)) if pad else z
+		z_pad = padding(z, (0, 0, 0, pad)) if pad else z
 		M = z_pad.shape[1] // Lc
 
 		q = self.w_q(z_pad).view(B, M, Lc, self.h, self.dh).permute(0, 1, 3, 2, 4).float()
-		q = F.normalize(q, p=2, dim=-1, eps=1e-6)  # [B, M, H, Lc, dh]
+		q = normalize(q, p=2, dim=-1, eps=1e-6)  # [B, M, H, Lc, dh]
 
 		state = self.init_state(B, z.device)
 		if M == 1:
@@ -315,9 +317,9 @@ class ContextMemory(nn.Module):
 		Mw = M - 1
 		hn = self.write_norm(z_pad[:, : Mw * Lc])
 		k = self.w_k(hn).view(B, Mw, Lc, self.h, self.dh).permute(0, 1, 3, 2, 4).float()
-		k = F.normalize(k, p=2, dim=-1, eps=1e-6)
+		k = normalize(k, p=2, dim=-1, eps=1e-6)
 		v = self.w_v(hn).view(B, Mw, Lc, self.h, self.dh).permute(0, 1, 3, 2, 4).float()
-		v = F.rms_norm(v, (self.dh,), eps=1e-6)
+		v = rms_norm(v, (self.dh,), eps=1e-6)
 
 		hn_chunks = hn.view(B, Mw, Lc, D)
 		alpha_logits = 4.0 * torch.tanh(self.decay_proj(hn_chunks.mean(dim=2)).float() / 4.0)
@@ -340,7 +342,7 @@ class ContextMemory(nn.Module):
 				u_eff = u_wy[:, j] - torch.matmul(w_wy[:, j], s0)
 				state = s0 + torch.matmul(k[:, j].transpose(-1, -2), u_eff)
 
-		if not torch.compiler.is_compiling():
+		if not compiler.is_compiling():
 			with torch.no_grad():
 				self._last_stats = dict(
 					state_norm=float(state.norm(dim=(-2, -1)).mean()),
@@ -351,106 +353,6 @@ class ContextMemory(nn.Module):
 
 		y = torch.stack(outs, dim=1).permute(0, 1, 3, 2, 4).reshape(B, M * Lc, D)[:, :C].to(z.dtype)
 		return self.gated(z, self.w_o(y))
-
-	def health_stats(self) -> dict[str, float]:
-		return dict(self._last_stats)
-
-
-class HaltingRouter(nn.Module):
-	"""Token-choice MoR halting router (stage 4).
-
-	Per-concept causal score p_i^(r) = sigmoid(softcap(w^T RMSNorm(Z_i^(r)) + b)) in (0, 1).
-	No cross-sequence pooling or top-k, preserving strict patch-level causality.
-	"""
-
-	def __init__(self, cfg):
-		super().__init__()
-		self.norm = RMSNorm(cfg.d_core)
-		self.proj = nn.Linear(cfg.d_core, 1, bias=True)
-		nn.init.constant_(self.proj.bias, 1.0)  # sigmoid(1) ~ 0.73 initial execution prob
-		self.ponder_weight = cfg.router_ponder_weight
-		self.balance_weight = cfg.router_balance_weight
-		self.kl_weight = getattr(cfg, "ouro_kl_weight", 1e-2)
-		self.target_depth = cfg.router_target_depth if cfg.router_target_depth > 0 else 0.75 * cfg.n_loops
-		self.threshold = cfg.router_threshold
-		self._last_stats: dict[str, float] = {}
-
-	def forward(self, z: torch.Tensor) -> torch.Tensor:
-		logits = self.proj(self.norm(z)).squeeze(-1).float()  # [B, C]
-		logits = 4.0 * torch.tanh(logits / 4.0)  # prevent dead 0/1 saturation
-		return torch.sigmoid(logits)
-
-	def compute_aux_loss(self, ps: list[torch.Tensor], valid_mask: torch.Tensor | None = None) -> torch.Tensor:
-		p_stack = torch.stack(ps, dim=0)  # [R, B, C]
-		depth = p_stack.sum(dim=0)  # [B, C]
-		if valid_mask is not None:
-			m = valid_mask.to(depth.dtype)
-			denom = m.sum().clamp(min=1.0)
-			mean_depth = (depth * m).sum() / denom
-		else:
-			mean_depth = depth.mean()
-		ponder = self.ponder_weight * mean_depth
-		balance = self.balance_weight * (mean_depth - self.target_depth).pow(2)
-		aux = ponder + balance
-
-		if not torch.compiler.is_compiling():
-			with torch.no_grad():
-				if valid_mask is not None and bool(valid_mask.any()):
-					d_valid = depth[valid_mask]
-					std_d = float(d_valid.std()) if d_valid.numel() > 1 else 0.0
-				else:
-					std_d = float(depth.std())
-				self._last_stats = dict(
-					mean_depth=float(mean_depth),
-					std_depth=std_d,
-					min_p=float(p_stack.min()),
-					max_p=float(p_stack.max()),
-					aux_loss=float(aux),
-				)
-
-		return aux
-
-	def compute_ponder_kl(
-		self, q_list: list[torch.Tensor], valid_mask: torch.Tensor | None = None
-	) -> torch.Tensor:
-		"""PonderNet/Ouro regularizer: KL(q || truncated Geometric(1/target_depth)) + ponder * E[depth]."""
-		q = torch.stack(q_list, dim=0).clamp(min=1e-7)  # [R, B, C]
-		q = q / q.sum(dim=0, keepdim=True)
-		R = q.shape[0]
-		lam = min(max(1.0 / max(self.target_depth, 1.0), 1e-3), 0.999)
-		r_idx = torch.arange(R, device=q.device, dtype=q.dtype)
-		prior = (1.0 - lam) ** r_idx * lam
-		prior[-1] = (1.0 - lam) ** (R - 1)
-		prior = prior.clamp(min=1e-7)
-		prior = prior / prior.sum()
-
-		kl = (q * (q.log() - prior[:, None, None].log())).sum(dim=0)  # [B, C]
-		depth = (q * (r_idx + 1.0)[:, None, None]).sum(dim=0)  # [B, C]
-		if valid_mask is not None:
-			m = valid_mask.to(depth.dtype)
-			denom = m.sum().clamp(min=1.0)
-			mean_kl = (kl * m).sum() / denom
-			mean_depth = (depth * m).sum() / denom
-		else:
-			mean_kl = kl.mean()
-			mean_depth = depth.mean()
-
-		aux = self.kl_weight * mean_kl + self.ponder_weight * mean_depth
-		if not torch.compiler.is_compiling():
-			with torch.no_grad():
-				if valid_mask is not None and bool(valid_mask.any()):
-					d_valid = depth[valid_mask]
-					std_d = float(d_valid.std()) if d_valid.numel() > 1 else 0.0
-				else:
-					std_d = float(depth.std())
-				self._last_stats = dict(
-					mean_depth=float(mean_depth),
-					std_depth=std_d,
-					min_p=float(q.min()),
-					max_p=float(q.max()),
-					aux_loss=float(aux),
-				)
-		return aux
 
 	def health_stats(self) -> dict[str, float]:
 		return dict(self._last_stats)

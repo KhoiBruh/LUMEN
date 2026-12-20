@@ -4,11 +4,12 @@ from __future__ import annotations
 import math
 
 import torch
-import torch.nn as nn
-import torch.nn.functional as F
+from torch import compiler, Tensor
+from torch.nn import Module
+from torch.nn.functional import log_softmax
 
 
-class FixedPatcher(nn.Module):
+class FixedPatcher(Module):
 	"""Fixed-size patches (stage 1-2). Trivially causal."""
 
 	def __init__(self, patch_size: int):
@@ -20,13 +21,13 @@ class FixedPatcher(nn.Module):
 			raise ValueError(f"T={T} must be a multiple of patch_size={self.P}")
 		return T // self.P
 
-	def patch_ids(self, x: torch.Tensor) -> torch.Tensor:
+	def patch_ids(self, x: Tensor) -> Tensor:
 		"""Patch index of every byte position, shape [T]."""
 		T = x.shape[1]
 		self.num_patches(T)
 		return torch.arange(T, device=x.device) // self.P
 
-	def patch_ids_and_avail(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+	def patch_ids_and_avail(self, x: Tensor) -> tuple[Tensor, Tensor]:
 		"""Returns (patch_ids [T], avail [T]) where avail[t] = (t + 1) // P (exact causal boundary)."""
 		T = x.shape[1]
 		self.num_patches(T)
@@ -35,7 +36,7 @@ class FixedPatcher(nn.Module):
 		return pids, avail
 
 
-class EntropyPatcher(nn.Module):
+class EntropyPatcher(Module):
 	"""BLT-style causal entropy boundary patcher (stage 5).
 
 	Uses a frozen causal byte LM to compute predictive entropy H(x_t | x_<t) in bits.
@@ -59,7 +60,7 @@ class EntropyPatcher(nn.Module):
 			p.requires_grad_(False)
 		self.ent_lm.eval()
 		self._last_stats: dict[str, float] = {}
-		self._stat_tensors: tuple[torch.Tensor, torch.Tensor, int] | None = None
+		self._stat_tensors: tuple[Tensor, Tensor, int] | None = None
 
 	@staticmethod
 	def _build_entropy_lm(cfg):
@@ -91,9 +92,9 @@ class EntropyPatcher(nn.Module):
 		"""Compile the frozen entropy byte LM without registering a duplicate submodule."""
 		self.__dict__["_compiled_ent_lm"] = torch.compile(self.ent_lm)
 
-	@torch.compiler.disable
+	@compiler.disable
 	@torch.no_grad()
-	def patch_ids_and_avail(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+	def patch_ids_and_avail(self, x: Tensor) -> tuple[Tensor, Tensor]:
 		"""Compute strictly causal (patch_ids [B, T], avail [B, T]).
 
 		avail[b, t] = pid[b, t+1] (using H_{t+1} from ent_lm(x)[:, t], strictly causal in x[:, :t+1]).
@@ -103,7 +104,7 @@ class EntropyPatcher(nn.Module):
 		compiled = self.__dict__.get("_compiled_ent_lm")
 		ent_fn = compiled if compiled is not None else self.ent_lm
 		logits = ent_fn(x).float()
-		log_p = F.log_softmax(logits, dim=-1)  # [B, T, 256]: index s predicts byte s+1
+		log_p = log_softmax(logits, dim=-1)  # [B, T, 256]: index s predicts byte s+1
 		H_all = -(log_p.exp() * log_p).sum(dim=-1) / math.log(2.0)  # [B, T] -> H_1 .. H_T
 
 		trig = H_all > self.threshold  # [B, T] for t = 1..T
@@ -134,9 +135,9 @@ class EntropyPatcher(nn.Module):
 		self._stat_tensors = (pids[:, -1].detach(), h_slice.detach(), T)
 		return pids, avail
 
-	@torch.compiler.disable
+	@compiler.disable
 	@torch.no_grad()
-	def patch_ids(self, x: torch.Tensor) -> torch.Tensor:
+	def patch_ids(self, x: Tensor) -> Tensor:
 		"""Compute strictly causal per-sample patch_ids of shape [B, T]."""
 		if x.shape[1] == 1:
 			return torch.zeros(x.shape[0], 1, device=x.device, dtype=torch.long)
@@ -159,7 +160,7 @@ class EntropyPatcher(nn.Module):
 
 	@torch.no_grad()
 	def patch_ids_and_avail_cached(
-		self, x: torch.Tensor, cache: EntropyPatcherCache
+		self, x: Tensor, cache: EntropyPatcherCache
 	) -> tuple[list[int], list[int]]:
 		"""Incrementally compute strictly causal (patch_ids, avail) lists for x [1, L]."""
 		pids = self.patch_ids_cached(x, cache)
@@ -167,7 +168,7 @@ class EntropyPatcher(nn.Module):
 		t_next = cache.byte_pos
 		h_next = cache.pending_H
 		trig_next = h_next > self.threshold
-		if self.delta > 0.0 and cache.prev_H is not None and (h_next - cache.prev_H) > self.delta:
+		if 0.0 < self.delta < (h_next - cache.prev_H) and cache.prev_H is not None:
 			trig_next = True
 		if trig_next:
 			is_start_next = True
@@ -175,20 +176,20 @@ class EntropyPatcher(nn.Module):
 			dist = t_next - cache.last_trig
 			is_start_next = (dist > 0) and (dist % self.max_patch_size == 0)
 		avail_last = cache.last_pid + (1 if is_start_next else 0)
-		if self.max_concepts > 0 and avail_last >= self.max_concepts:
+		if 0 < self.max_concepts <= avail_last:
 			avail_last = self.max_concepts - 1
 		avail = pids[1:] + [avail_last]
 		return pids, avail
 
 	@torch.no_grad()
-	def patch_ids_cached(self, x: torch.Tensor, cache: EntropyPatcherCache) -> list[int]:
+	def patch_ids_cached(self, x: Tensor, cache: EntropyPatcherCache) -> list[int]:
 		"""Incrementally compute strictly causal patch IDs for x [1, L]."""
 		B, L = x.shape
 		if B != 1:
 			raise ValueError(f"EntropyPatcher KV-cache requires batch_size=1, got {B}")
 
 		ent_logits = self.ent_lm.forward_cached(x, cache.ent_cache).float()
-		log_p = F.log_softmax(ent_logits, dim=-1)
+		log_p = log_softmax(ent_logits, dim=-1)
 		h_list = (-(log_p.exp() * log_p).sum(dim=-1) / math.log(2.0))[0].tolist()
 
 		pids: list[int] = []
@@ -209,7 +210,7 @@ class EntropyPatcher(nn.Module):
 
 			h_t = cache.pending_H if s == 0 else h_list[s - 1]
 			trig = h_t > thr
-			if delta > 0.0 and cache.prev_H is not None and (h_t - cache.prev_H) > delta:
+			if 0.0 < delta < (h_t - cache.prev_H) and cache.prev_H is not None:
 				trig = True
 
 			if trig:
@@ -221,7 +222,7 @@ class EntropyPatcher(nn.Module):
 
 			if is_start:
 				nxt = cache.last_pid + 1
-				if max_c > 0 and nxt >= max_c:
+				if 0 < max_c <= nxt:
 					nxt = max_c - 1
 				cache.last_pid = nxt
 
@@ -288,8 +289,8 @@ def _build_byte_class_table() -> list[int]:
 
 
 def _boundaries_to_pids_avail(
-	trig: torch.Tensor, max_patch_size: int, max_concepts: int
-) -> tuple[torch.Tensor, torch.Tensor]:
+	trig: Tensor, max_patch_size: int, max_concepts: int
+) -> tuple[Tensor, Tensor]:
 	"""Convert causal close-after triggers [B, T] (trig[:, s] = start new patch at s+1) -> (pids, avail)."""
 	B, T = trig.shape
 	device = trig.device
@@ -327,13 +328,13 @@ class SpacePatcherCache:
 		self.pending_trig = False
 
 	def snapshot(self) -> tuple:
-		return (self.byte_pos, self.last_trig, self.last_pid, self.prev_cls, self.pending_trig)
+		return self.byte_pos, self.last_trig, self.last_pid, self.prev_cls, self.pending_trig
 
 	def restore(self, snap: tuple) -> None:
 		self.byte_pos, self.last_trig, self.last_pid, self.prev_cls, self.pending_trig = snap
 
 
-class SpacePatcher(nn.Module):
+class SpacePatcher(Module):
 	"""Strictly causal, 0-param, 100% symmetric lexical UTF-8 boundary patcher (SpaceByte-style).
 
 	Closes the current patch right after byte s (starting a new patch at s+1) when:
@@ -352,9 +353,9 @@ class SpacePatcher(nn.Module):
 		self.register_buffer("_cls_table", torch.tensor(tbl, dtype=torch.long), persistent=False)
 		self._cls_list = tbl
 		self._last_stats: dict[str, float] = {}
-		self._stat_tensors: tuple[torch.Tensor, int] | None = None
+		self._stat_tensors: tuple[Tensor, int] | None = None
 
-	def patch_ids_and_avail(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+	def patch_ids_and_avail(self, x: Tensor) -> tuple[Tensor, Tensor]:
 		B, T = x.shape
 		cls = self._cls_table[x.long()]  # [B, T]
 		prev_cls = torch.full_like(cls, -1)
@@ -365,11 +366,11 @@ class SpacePatcher(nn.Module):
 		is_alnum_switch = ((cls == 1) & (prev_cls == 2)) | ((cls == 2) & (prev_cls == 1))
 		trig = is_space_end | is_punct | is_alnum_switch
 		pids, avail = _boundaries_to_pids_avail(trig, self.max_patch_size, self.max_concepts)
-		if not torch.compiler.is_compiling():
+		if not compiler.is_compiling():
 			self._stat_tensors = (pids[:, -1].detach(), T)
 		return pids, avail
 
-	def patch_ids(self, x: torch.Tensor) -> torch.Tensor:
+	def patch_ids(self, x: Tensor) -> Tensor:
 		pids, _ = self.patch_ids_and_avail(x)
 		return pids
 
@@ -388,7 +389,7 @@ class SpacePatcher(nn.Module):
 		return SpacePatcherCache()
 
 	def patch_ids_and_avail_cached(
-		self, x: torch.Tensor, cache: SpacePatcherCache
+		self, x: Tensor, cache: SpacePatcherCache
 	) -> tuple[list[int], list[int]]:
 		B, L = x.shape
 		if B != 1:
@@ -415,7 +416,7 @@ class SpacePatcher(nn.Module):
 					is_start = (dist > 0) and (dist % max_p == 0)
 				if is_start:
 					nxt = cache.last_pid + 1
-					if max_c > 0 and nxt >= max_c:
+					if 0 < max_c <= nxt:
 						nxt = max_c - 1
 					cache.last_pid = nxt
 				pids.append(cache.last_pid)
@@ -437,7 +438,7 @@ class SpacePatcher(nn.Module):
 			dist = t_next - cache.last_trig
 			is_start_next = (dist > 0) and (dist % max_p == 0)
 		avail_last = cache.last_pid + (1 if is_start_next else 0)
-		if max_c > 0 and avail_last >= max_c:
+		if 0 < max_c <= avail_last:
 			avail_last = max_c - 1
 		return pids, pids[1:] + [avail_last]
 

@@ -4,7 +4,7 @@ import torch.nn.functional as F
 
 from conftest import tiny_cfg
 from lumen.model import LumenModel
-from lumen.modules.stubs import ContextMemory
+from lumen.modules.memory import ContextMemory
 from lumen.optim import build_optimizers, split_params
 
 

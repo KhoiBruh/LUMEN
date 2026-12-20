@@ -2,14 +2,28 @@
 from __future__ import annotations
 
 import torch
-import torch.nn as nn
-import torch.nn.functional as F
+from torch import compiler
+from torch import Tensor
+from torch.nn import init, Embedding, Parameter, ModuleList, Module, Linear
+from torch.nn.functional import cross_entropy
 from torch.utils.checkpoint import checkpoint
 
-from .common import Block, FastWeightCrossRead, GatedResidual, KVCache, MultiSlotLocalCross, RMSNorm, RotaryEmbedding, SwiGLU, chunk_causal_mask, sliding_block_mask, sliding_causal_mask
+from .common import (
+	Block,
+	FastWeightCrossRead,
+	GatedResidual,
+	KVCache,
+	MultiSlotLocalCross,
+	RMSNorm,
+	RotaryEmbedding,
+	SwiGLU,
+	chunk_causal_mask,
+	sliding_block_mask,
+	sliding_causal_mask
+)
 
 
-class MultiByteHead(nn.Module):
+class MultiByteHead(Module):
 	"""DeepSeek-V3 style sequential Multi-Byte Prediction head (zero attention, O(1) draft step).
 
 	Given decoder hidden state h_0 at position t (predicting x_{t+1}), step k in 0..K-1
@@ -26,13 +40,13 @@ class MultiByteHead(nn.Module):
 		self.mtp_steps = mtp_steps
 		self.h_norm = RMSNorm(dim)
 		self.e_norm = RMSNorm(dim)
-		self.proj = nn.Linear(2 * dim, dim, bias=False)
-		self.step_emb = nn.Embedding(mtp_steps, dim)
-		nn.init.normal_(self.step_emb.weight, std=dim ** -0.5)
+		self.proj = Linear(2 * dim, dim, bias=False)
+		self.step_emb = Embedding(mtp_steps, dim)
+		init.normal_(self.step_emb.weight, std=dim ** -0.5)
 		self.ffn_norm = RMSNorm(dim)
 		self.ffn = SwiGLU(dim, hidden_mult)
 
-	def step(self, h_prev: torch.Tensor, next_embed: torch.Tensor, k: int) -> torch.Tensor:
+	def step(self, h_prev: Tensor, next_embed: Tensor, k: int) -> Tensor:
 		"""Advance hidden state by 1 byte conditioned on next_embed [..., D] at MTP step k."""
 		u = self.proj(torch.cat([self.h_norm(h_prev), self.e_norm(next_embed)], dim=-1))
 		u = u + self.step_emb.weight[k].to(u.dtype)
@@ -40,13 +54,13 @@ class MultiByteHead(nn.Module):
 
 	def compute_loss(
 		self,
-		h_main: torch.Tensor,
-		targets: torch.Tensor,
+		h_main: Tensor,
+		targets: Tensor,
 		embed_fn,
 		norm_fn,
 		lm_head_fn,
-		loss_mask: torch.Tensor | None = None,
-	) -> torch.Tensor:
+		loss_mask: Tensor | None = None,
+	) -> Tensor:
 		"""Compute averaged sequential MTP cross-entropy loss across steps k=0..K-1.
 
 		targets [B, T] holds y[:, t] = x[:, t+1]. Step k predicts targets[:, k+1:]
@@ -58,16 +72,16 @@ class MultiByteHead(nn.Module):
 		for k in range(self.mtp_steps):
 			if T <= k + 1:
 				break
-			cond_bytes = targets[:, k : T - 1].long()
-			tgt_bytes = targets[:, k + 1 : T].long()
+			cond_bytes = targets[:, k: T - 1].long()
+			tgt_bytes = targets[:, k + 1: T].long()
 			h_cur = self.step(h_cur[:, :-1], embed_fn(cond_bytes), k)
 			logits_k = lm_head_fn(norm_fn(h_cur)).float()
 			if loss_mask is None:
-				ce_k = F.cross_entropy(logits_k.reshape(-1, logits_k.shape[-1]), tgt_bytes.reshape(-1))
+				ce_k = cross_entropy(logits_k.reshape(-1, logits_k.shape[-1]), tgt_bytes.reshape(-1))
 			else:
-				m_k = loss_mask[:, k + 1 : T].float().reshape(-1)
+				m_k = loss_mask[:, k + 1: T].float().reshape(-1)
 				denom = m_k.sum().clamp_min(1.0)
-				ce_tok = F.cross_entropy(
+				ce_tok = cross_entropy(
 					logits_k.reshape(-1, logits_k.shape[-1]), tgt_bytes.reshape(-1), reduction="none"
 				)
 				ce_k = (ce_tok * m_k).sum() / denom
@@ -77,7 +91,7 @@ class MultiByteHead(nn.Module):
 		return sum(losses) / len(losses)
 
 
-class ByteDecoder(nn.Module):
+class ByteDecoder(Module):
 	def __init__(self, cfg):
 		super().__init__()
 		self.cfg = cfg
@@ -89,12 +103,12 @@ class ByteDecoder(nn.Module):
 		self.bypass_fast_mem = bool(getattr(cfg, "bypass_fast_mem", False))
 		d = cfg.d_lang
 		rope = RotaryEmbedding(d // cfg.n_heads_lang, cfg.max_seq_len, cfg.rope_base)
-		self.layers = nn.ModuleList(
+		self.layers = ModuleList(
 			Block(d, cfg.n_heads_lang, rope, qk_norm=cfg.use_qk_norm)
 			for _ in range(cfg.dec_layers)
 		)
-		self.to_lang = nn.Linear(cfg.d_core, d, bias=False)
-		self.concept_gate = GatedResidual(d, init=0.5)
+		self.to_lang = Linear(cfg.d_core, d, bias=False)
+		self.concept_gate = GatedResidual(d, initial=0.5)
 		self.multi_slot = None
 		self.fast_mem = None
 		if self.multi_slot_layer >= 0:
@@ -110,9 +124,9 @@ class ByteDecoder(nn.Module):
 				chunk_size=cfg.dec_fast_mem_chunk, gate_init=cfg.memory_gate_init,
 				multiscale=cfg.dec_fast_mem_multiscale
 			)
-		self.bos = nn.Parameter(torch.zeros(1, 1, cfg.d_core))
+		self.bos = Parameter(torch.zeros(1, 1, cfg.d_core))
 		self.norm = RMSNorm(d)
-		self.lm_head = nn.Linear(d, cfg.vocab_size, False)
+		self.lm_head = Linear(d, cfg.vocab_size, False)
 		self.mtp = MultiByteHead(d, cfg.mtp_steps, cfg.mtp_hidden_mult) if cfg.mtp_steps > 0 else None
 		self.grad_ckpt = False
 
@@ -129,11 +143,12 @@ class ByteDecoder(nn.Module):
 		)  # [B, C+1, d_core]
 
 		window = self.cfg.local_window
-		use_flex = self.cfg.use_flex_attention and h_bytes.is_cuda and T >= 128 and (T % 128 == 0 or torch.compiler.is_compiling())
+		use_flex = self.cfg.use_flex_attention and h_bytes.is_cuda and T >= 128 and (
+			T % 128 == 0 or compiler.is_compiling())
 		if T <= window:
 			mask, bm, is_causal = None, None, True
 		elif use_flex:
-			mask, bm, is_causal = None, sliding_block_mask(None, None, T, window, h_bytes.device), False
+			mask, bm, is_causal = None, sliding_block_mask(T, window, h_bytes.device), False
 		else:
 			mask, bm, is_causal = sliding_causal_mask(T, window, h_bytes.device), None, False
 
@@ -167,9 +182,9 @@ class ByteDecoder(nn.Module):
 		return logits
 
 	def forward_cached(
-		self, h_bytes: torch.Tensor, self_kv: list[KVCache],
-		pos_offset: int, c_lang: torch.Tensor,
-		slot_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+		self, h_bytes: Tensor, self_kv: list[KVCache],
+		pos_offset: int, c_lang: Tensor,
+		slot_kv: tuple[Tensor, Tensor] | None = None,
 		fast_mem_info: tuple | None = None,
 		return_hidden: bool = False
 	):
@@ -177,7 +192,7 @@ class ByteDecoder(nn.Module):
 		_, L, _ = h_bytes.shape
 		window = self.cfg.local_window
 		mask = None
-		if L > 1 and (pos_offset > 0 or (window > 0 and L > window)):
+		if L > 1 and (pos_offset > 0 or (0 < window < L)):
 			kv_start = max(0, pos_offset - window + 1) if window > 0 else 0
 			mask = chunk_causal_mask(L, pos_offset + L - kv_start, pos_offset, kv_start, window, h_bytes.device)
 		global_mask = (
@@ -197,7 +212,9 @@ class ByteDecoder(nn.Module):
 				if fast_mem_info[0] == "state":
 					h = self.fast_mem.read_state(h, fast_mem_info[1])
 				else:
-					h = self.fast_mem.forward_cached_chunk(h, fast_mem_info[1], fast_mem_info[2], fast_mem_info[3], fast_mem_info[4])
+					h = self.fast_mem.forward_cached_chunk(
+						h, fast_mem_info[1], fast_mem_info[2], fast_mem_info[3], fast_mem_info[4]
+						)
 		logits = self.lm_head(self.norm(h))
 		if return_hidden:
 			return logits, h

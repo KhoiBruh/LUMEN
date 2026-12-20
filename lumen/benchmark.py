@@ -25,7 +25,7 @@ from safetensors.torch import load_model
 from .config import load_config
 from .generate import generate
 from .model import BaselineModel, LumenModel, bpb, build_model, count_params, flops_per_byte
-from .modules.patching import EntropyPatcher
+from .modules.patcher import EntropyPatcher
 
 BLIMP_PHENOMENA = [
 	"anaphor_gender_agreement",

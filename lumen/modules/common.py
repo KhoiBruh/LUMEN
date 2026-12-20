@@ -1,48 +1,52 @@
 """Shared building blocks: RMSNorm, SwiGLU, RoPE, attention, gated residual."""
 from __future__ import annotations
 
-import torch
-import torch.nn as nn
 import torch.nn.functional as F
+
+import torch
+from torch import Tensor
+
+from torch.nn import init, Parameter, Module, Linear
 from torch.nn.attention.flex_attention import create_block_mask, flex_attention
 
 _compiled_flex_fn = None
 
 
-def _run_flex_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, block_mask) -> torch.Tensor:
+def _run_flex_attention(q: Tensor, k: Tensor, v: Tensor, block_mask) -> Tensor:
 	"""Run fused Triton FlexAttention both inside torch.compile and in eager CUDA prefill/eval."""
 	if torch.compiler.is_compiling():
 		return flex_attention(q, k, v, block_mask=block_mask)
+
 	global _compiled_flex_fn
 	if _compiled_flex_fn is None:
 		_compiled_flex_fn = torch.compile(flex_attention)
 	return _compiled_flex_fn(q, k, v, block_mask=block_mask)
 
 
-class RMSNorm(nn.Module):
+class RMSNorm(Module):
 	def __init__(self, dim: int, eps: float = 1e-6):
 		super().__init__()
 		self.eps = eps
-		self.weight = nn.Parameter(torch.ones(dim))
+		self.weight = Parameter(torch.ones(dim))
 
 	def forward(self, x):
 		return F.rms_norm(x, (x.shape[-1],), self.weight, self.eps)
 
 
-class SwiGLU(nn.Module):
+class SwiGLU(Module):
 	def __init__(self, dim: int, mult: float = 8 / 3):
 		super().__init__()
 		hidden = int(dim * mult)
 		hidden = (hidden + 63) // 64 * 64
-		self.w_in = nn.Linear(dim, 2 * hidden, bias=False)
-		self.w_out = nn.Linear(hidden, dim, bias=False)
+		self.w_in = Linear(dim, 2 * hidden, bias=False)
+		self.w_out = Linear(hidden, dim, bias=False)
 
 	def forward(self, x):
 		a, b = self.w_in(x).chunk(2, dim=-1)
 		return self.w_out(F.silu(a) * b)
 
 
-class RotaryEmbedding(nn.Module):
+class RotaryEmbedding(Module):
 	def __init__(self, head_dim: int, max_len: int, base: float = 10000.0):
 		super().__init__()
 		inv = 1.0 / (base ** (torch.arange(0, head_dim, 2).float() / head_dim))
@@ -68,14 +72,14 @@ class KVCache:
 
 	def __init__(self, capacity: int):
 		self.capacity = capacity
-		self.k: torch.Tensor | None = None
-		self.v: torch.Tensor | None = None
+		self.k: Tensor | None = None
+		self.v: Tensor | None = None
 		self.length: int = 0
 
 	def reset(self):
 		self.length = 0
 
-	def update(self, k: torch.Tensor, v: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+	def update(self, k: Tensor, v: Tensor) -> tuple[Tensor, Tensor]:
 		B, H, L, Dh = k.shape
 		end = self.length + L
 		if end > self.capacity:
@@ -88,26 +92,26 @@ class KVCache:
 		self.length = end
 		return self.k[:, :, :end], self.v[:, :, :end]
 
-	def view(self, start: int = 0, end: int | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+	def view(self, start: int = 0, end: int | None = None) -> tuple[Tensor, Tensor]:
 		end = self.length if end is None else end
 		return self.k[:, :, start:end], self.v[:, :, start:end]
 
 
-class Attention(nn.Module):
+class Attention(Module):
 	"""Multi-head attention (self or cross) built on SDPA."""
 
 	def __init__(
 		self, dim: int, n_heads: int, ctx_dim: int | None = None,
-		rope: RotaryEmbedding | None = None, qk_norm: bool = False
+		rope: RotaryEmbedding | None = None, qk_norm: torch.bool = False
 	):
 		super().__init__()
 		assert dim % n_heads == 0
 		self.n_heads = n_heads
 		self.head_dim = dim // n_heads
 		ctx_dim = ctx_dim or dim
-		self.q = nn.Linear(dim, dim, bias=False)
-		self.kv = nn.Linear(ctx_dim, 2 * dim, bias=False)
-		self.o = nn.Linear(dim, dim, bias=False)
+		self.q = Linear(dim, dim, bias=False)
+		self.kv = Linear(ctx_dim, 2 * dim, bias=False)
+		self.o = Linear(dim, dim, bias=False)
 		self.rope = rope
 		self.q_norm = RMSNorm(self.head_dim) if qk_norm else None
 		self.k_norm = RMSNorm(self.head_dim) if qk_norm else None
@@ -118,9 +122,9 @@ class Attention(nn.Module):
 
 	def forward(
 		self, x, ctx=None, mask=None, is_causal=False, block_mask=None,
-		kv_cache=None, pos_offset: int = 0, return_kv: bool = False,
-		kv_frozen: tuple[torch.Tensor, torch.Tensor] | None = None,
-		active_mask: torch.Tensor | None = None
+		kv_cache=None, pos_offset: int = 0, return_kv: torch.bool = False,
+		kv_frozen: tuple[Tensor, Tensor] | None = None,
+		active_mask: Tensor | None = None
 	):
 		ctx = x if ctx is None else ctx
 		q = self._split(self.q(x))
@@ -160,11 +164,11 @@ class Attention(nn.Module):
 		return out
 
 	def forward_cached(
-		self, x: torch.Tensor, cache: KVCache, pos_offset: int,
-		window: int = 0, mask: torch.Tensor | None = None,
-		kv_frozen: tuple[torch.Tensor, torch.Tensor] | None = None,
-		active_mask: torch.Tensor | None = None
-	) -> torch.Tensor:
+		self, x: Tensor, cache: KVCache, pos_offset: int,
+		window: int = 0, mask: Tensor | None = None,
+		kv_frozen: tuple[Tensor, Tensor] | None = None,
+		active_mask: Tensor | None = None
+	) -> Tensor:
 		B, L, _ = x.shape
 		q = self._split(self.q(x))
 		k, v = self.kv(x).chunk(2, dim=-1)
@@ -199,7 +203,7 @@ class Attention(nn.Module):
 		y = F.scaled_dot_product_attention(q, k_view, v_view, attn_mask=mask, is_causal=is_causal)
 		return self.o(y.transpose(1, 2).reshape(B, L, self.n_heads * self.head_dim))
 
-	def append_kv(self, ctx: torch.Tensor, cache: KVCache) -> None:
+	def append_kv(self, ctx: Tensor, cache: KVCache) -> None:
 		k, v = self.kv(ctx).chunk(2, dim=-1)
 		k, v = self._split(k), self._split(v)
 		if self.k_norm is not None:
@@ -207,8 +211,8 @@ class Attention(nn.Module):
 		cache.update(k, v)
 
 	def forward_cross_cached(
-		self, x: torch.Tensor, cache: KVCache, mask: torch.Tensor | None = None
-	) -> torch.Tensor:
+		self, x: Tensor, cache: KVCache, mask: Tensor | None = None
+	) -> Tensor:
 		B, L, _ = x.shape
 		q = self._split(self.q(x))
 		if self.q_norm is not None:
@@ -218,7 +222,7 @@ class Attention(nn.Module):
 		return self.o(y.transpose(1, 2).reshape(B, L, self.n_heads * self.head_dim))
 
 
-class Block(nn.Module):
+class Block(Module):
 	"""Pre-norm transformer block."""
 
 	def __init__(
@@ -227,7 +231,7 @@ class Block(nn.Module):
 		n_heads: int,
 		rope=None,
 		ffn_mult: float = 8 / 3,
-		qk_norm: bool = False
+		qk_norm: torch.bool = False
 	):
 		super().__init__()
 		self.norm1 = RMSNorm(dim)
@@ -236,9 +240,9 @@ class Block(nn.Module):
 		self.ffn = SwiGLU(dim, ffn_mult)
 
 	def forward(
-		self, x, mask=None, is_causal=False, block_mask=None, film: torch.Tensor | None = None,
-		kv_frozen: tuple[torch.Tensor, torch.Tensor] | None = None,
-		active_mask: torch.Tensor | None = None, return_kv: bool = False
+		self, x, mask=None, is_causal=False, block_mask=None, film: Tensor | None = None,
+		kv_frozen: tuple[Tensor, Tensor] | None = None,
+		active_mask: Tensor | None = None, return_kv: torch.bool = False
 	):
 		attn_kw = dict(
 			mask=mask, is_causal=is_causal, block_mask=block_mask,
@@ -260,11 +264,11 @@ class Block(nn.Module):
 		return (x, kv) if return_kv else x
 
 	def forward_cached(
-		self, x: torch.Tensor, self_cache: KVCache, pos_offset: int,
-		window: int = 0, mask: torch.Tensor | None = None, film: torch.Tensor | None = None,
-		kv_frozen: tuple[torch.Tensor, torch.Tensor] | None = None,
-		active_mask: torch.Tensor | None = None
-	) -> torch.Tensor:
+		self, x: Tensor, self_cache: KVCache, pos_offset: int,
+		window: int = 0, mask: Tensor | None = None, film: Tensor | None = None,
+		kv_frozen: tuple[Tensor, Tensor] | None = None,
+		active_mask: Tensor | None = None
+	) -> Tensor:
 		attn_kw = dict(
 			window=window, mask=mask, kv_frozen=kv_frozen, active_mask=active_mask,
 		)
@@ -278,19 +282,19 @@ class Block(nn.Module):
 		return x + self.ffn(self.norm2(x))
 
 
-class GatedResidual(nn.Module):
+class GatedResidual(Module):
 	"""h + g * RMSNorm(update), scalar-per-channel gate initialized small."""
 
-	def __init__(self, dim: int, init: float = 0.1):
+	def __init__(self, dim: int, initial: float = 0.1):
 		super().__init__()
 		self.norm = RMSNorm(dim)
-		self.gate = nn.Parameter(torch.full((dim,), init))
+		self.gate = Parameter(torch.full((dim,), initial))
 
 	def forward(self, h, update):
 		return h + self.gate * self.norm(update)
 
 
-class MultiSlotLocalCross(nn.Module):
+class MultiSlotLocalCross(Module):
 	"""O(T*K), O(1)-VRAM local concept unpacker: expands each concept into K slots; each byte attends to its K slots.
 
 	Projects concepts ONCE at concept resolution [B, C_ctx, d_core] -> K (k, v) slots (4x fewer matmuls than byte-level),
@@ -299,7 +303,7 @@ class MultiSlotLocalCross(nn.Module):
 
 	def __init__(
 		self, dim: int, n_heads: int, ctx_dim: int, n_slots: int = 4,
-		qk_norm: bool = True, gate_init: float = 0.5
+		qk_norm: torch.bool = True, gate_init: float = 0.5
 	):
 		super().__init__()
 		assert dim % n_heads == 0
@@ -308,14 +312,14 @@ class MultiSlotLocalCross(nn.Module):
 		self.n_slots = n_slots
 		self.norm_q = RMSNorm(dim)
 		self.norm_c = RMSNorm(ctx_dim)
-		self.q = nn.Linear(dim, dim, bias=False)
-		self.kv_proj = nn.Linear(ctx_dim, 2 * n_slots * dim, bias=False)
-		self.o = nn.Linear(dim, dim, bias=False)
+		self.q = Linear(dim, dim, bias=False)
+		self.kv_proj = Linear(ctx_dim, 2 * n_slots * dim, bias=False)
+		self.o = Linear(dim, dim, bias=False)
 		self.q_norm = RMSNorm(self.head_dim) if qk_norm else None
 		self.k_norm = RMSNorm(self.head_dim) if qk_norm else None
-		self.gate = nn.Parameter(torch.full((dim,), gate_init))
+		self.gate = Parameter(torch.full((dim,), gate_init))
 
-	def project_slots(self, concepts: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+	def project_slots(self, concepts: Tensor) -> tuple[Tensor, Tensor]:
 		"""concepts [B, C, d_core] -> (k_slots, v_slots) each [B, C, K, H, Dh]."""
 		B, C, _ = concepts.shape
 		D = self.n_heads * self.head_dim
@@ -325,7 +329,7 @@ class MultiSlotLocalCross(nn.Module):
 			k = self.k_norm(k)
 		return k, v
 
-	def attend_slots(self, h: torch.Tensor, k_t: torch.Tensor, v_t: torch.Tensor) -> torch.Tensor:
+	def attend_slots(self, h: Tensor, k_t: Tensor, v_t: Tensor) -> Tensor:
 		"""h [B, L, D], k_t/v_t [B, L or 1, K, H, Dh] -> h + gated local slot attention."""
 		B, L, D = h.shape
 		q = self.q(self.norm_q(h)).view(B, L, self.n_heads, self.head_dim)
@@ -339,7 +343,7 @@ class MultiSlotLocalCross(nn.Module):
 		y = torch.einsum("blkh,blkhd->blhd", w, v_t).reshape(B, L, D)
 		return h + self.gate * self.o(y)
 
-	def forward(self, h: torch.Tensor, ctx: torch.Tensor, avail: torch.Tensor) -> torch.Tensor:
+	def forward(self, h: Tensor, ctx: Tensor, avail: Tensor) -> Tensor:
 		k_c, v_c = self.project_slots(ctx)  # [B, C_ctx, K, H, Dh]
 		B, T, D = h.shape
 		q = self.q(self.norm_q(h)).view(B, T, self.n_heads, self.head_dim)
@@ -379,7 +383,7 @@ class MultiSlotLocalCross(nn.Module):
 		return h + self.gate * self.o(y)
 
 
-class FastWeightCrossRead(nn.Module):
+class FastWeightCrossRead(Module):
 	"""O(T), O(1)-VRAM Gated DeltaNet long-term memory cross-read for ByteDecoder (ZERO cross-KV-cache).
 
 	Concepts write sequentially into a fixed-size per-head fast-weight matrix S [B, H, Dh, Dh]
@@ -390,7 +394,7 @@ class FastWeightCrossRead(nn.Module):
 
 	def __init__(
 		self, dim: int, n_heads: int, ctx_dim: int,
-		chunk_size: int = 64, gate_init: float = 0.1, multiscale: bool = False
+		chunk_size: int = 64, gate_init: float = 0.1, multiscale: torch.bool = False
 	):
 		super().__init__()
 		assert dim % n_heads == 0
@@ -403,12 +407,12 @@ class FastWeightCrossRead(nn.Module):
 		# 2D projections -> Muon; decay/strength/gate -> AdamW (see lumen/optim.py).
 		self.norm_q = RMSNorm(dim)
 		self.norm_c = RMSNorm(ctx_dim)
-		self.w_q = nn.Linear(dim, dim, bias=False)
-		self.w_k = nn.Linear(ctx_dim, dim, bias=False)
-		self.w_v = nn.Linear(ctx_dim, dim, bias=False)
-		self.w_o = nn.Linear(dim, dim, bias=False)
-		self.decay_proj = nn.Linear(ctx_dim, n_heads, bias=True)
-		self.strength_proj = nn.Linear(ctx_dim, n_heads, bias=True)
+		self.w_q = Linear(dim, dim, bias=False)
+		self.w_k = Linear(ctx_dim, dim, bias=False)
+		self.w_v = Linear(ctx_dim, dim, bias=False)
+		self.w_o = Linear(dim, dim, bias=False)
+		self.decay_proj = Linear(ctx_dim, n_heads, bias=True)
+		self.strength_proj = Linear(ctx_dim, n_heads, bias=True)
 		if multiscale:
 			# Half unconstrained (short/mid-range), half log-spaced long-range floors (0.985..0.996/concept).
 			n_short = n_heads // 2
@@ -427,12 +431,12 @@ class FastWeightCrossRead(nn.Module):
 		else:
 			self.register_buffer("alpha_min", None, persistent=False)
 			# Softcap 8.0 lets per-concept alpha reach 0.99966 (half-life ~2000 concepts / ~8k bytes).
-			nn.init.constant_(self.decay_proj.bias, 4.0)
-		nn.init.constant_(self.strength_proj.bias, -1.0)
-		self.gated = GatedResidual(dim, init=gate_init)
+			init.constant_(self.decay_proj.bias, 4.0)
+		init.constant_(self.strength_proj.bias, -1.0)
+		self.gated = GatedResidual(dim, initial=gate_init)
 		self._last_stats: dict[str, float] = {}
 
-	def _compute_log_alpha(self, alpha_logits: torch.Tensor) -> torch.Tensor:
+	def _compute_log_alpha(self, alpha_logits: Tensor) -> Tensor:
 		"""alpha_logits [B, C, H] (FP32, softcapped in [-8, 8]) -> log(alpha_t) [B, C, H] (FP32)."""
 		if not self.multiscale:
 			return F.logsigmoid(alpha_logits)
@@ -441,12 +445,12 @@ class FastWeightCrossRead(nn.Module):
 		log_floored = torch.log1p(-one_minus * torch.sigmoid(-alpha_logits))
 		return torch.where(a_min == 0.0, F.logsigmoid(alpha_logits), log_floored)
 
-	def init_state(self, batch_size: int, device) -> torch.Tensor:
+	def init_state(self, batch_size: int, device) -> Tensor:
 		return torch.zeros(batch_size, self.h, self.dh, self.dh, device=device, dtype=torch.float32)
 
 	def _prepare_chunks(
-		self, concepts: torch.Tensor, init_state: torch.Tensor | None = None
-	) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]:
+		self, concepts: Tensor, init_state: Tensor | None = None
+	) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, int]:
 		"""Project concepts [B, C, ctx_dim] and compute exact chunk-parallel WY/UT factors + boundary states."""
 		B, C, _ = concepts.shape
 		state = self.init_state(B, concepts.device) if init_state is None else init_state.float()
@@ -520,10 +524,10 @@ class FastWeightCrossRead(nn.Module):
 
 	@torch.compiler.disable
 	def _read_from_chunks(
-		self, q: torch.Tensor, s_prev: torch.Tensor, k_chunks: torch.Tensor,
-		u_eff: torch.Tensor, g: torch.Tensor, avail: torch.Tensor, Lc: int,
+		self, q: Tensor, s_prev: Tensor, k_chunks: Tensor,
+		u_eff: Tensor, g: Tensor, avail: Tensor, Lc: int,
 		compute_dtype: torch.dtype
-	) -> torch.Tensor:
+	) -> Tensor:
 		"""Evaluate inclusive read y_t = q_t @ S_{avail[t]} over all T bytes using Tensor Core matmuls + 1 sync."""
 		B, H, T, Dh = q.shape
 		M = s_prev.shape[1]
@@ -575,7 +579,7 @@ class FastWeightCrossRead(nn.Module):
 
 		return y_out
 
-	def forward(self, h: torch.Tensor, ctx: torch.Tensor, avail: torch.Tensor) -> torch.Tensor:
+	def forward(self, h: Tensor, ctx: Tensor, avail: Tensor) -> Tensor:
 		B, T, D = h.shape
 		q = F.normalize(self.w_q(self.norm_q(h)).view(B, T, self.h, self.dh).transpose(1, 2).float(), p=2, dim=-1, eps=1e-6)
 		s_prev, k_chunks, u_eff, g, _, Lc = self._prepare_chunks(ctx)
@@ -583,7 +587,7 @@ class FastWeightCrossRead(nn.Module):
 		out = self.w_o(y.transpose(1, 2).reshape(B, T, D))
 		return self.gated(h, out)
 
-	def _write_one(self, cn_i: torch.Tensor, state: torch.Tensor) -> torch.Tensor:
+	def _write_one(self, cn_i: Tensor, state: Tensor) -> Tensor:
 		B = cn_i.shape[0]
 		k = F.normalize(self.w_k(cn_i).view(B, 1, self.h, self.dh).transpose(1, 2).float(), p=2, dim=-1, eps=1e-6)
 		v = F.rms_norm(self.w_v(cn_i).view(B, 1, self.h, self.dh).transpose(1, 2).float(), (self.dh,), eps=1e-6)
@@ -595,7 +599,7 @@ class FastWeightCrossRead(nn.Module):
 		u = beta * (v - torch.matmul(k, s0))
 		return s0 + torch.matmul(k.transpose(-1, -2), u)
 
-	def write_steps(self, concepts: torch.Tensor, state: torch.Tensor) -> torch.Tensor:
+	def write_steps(self, concepts: Tensor, state: Tensor) -> Tensor:
 		"""Advance state [B, H, Dh, Dh] by writing concepts [B, K, ctx_dim]."""
 		B, K, _ = concepts.shape
 		state = state.float()
@@ -607,7 +611,7 @@ class FastWeightCrossRead(nn.Module):
 		_, _, _, _, final_state, _ = self._prepare_chunks(concepts, state)
 		return final_state
 
-	def read_state(self, h: torch.Tensor, state: torch.Tensor) -> torch.Tensor:
+	def read_state(self, h: Tensor, state: Tensor) -> Tensor:
 		"""O(1)-VRAM single/uniform-state read for cached decode: h [B, L, D] -> h + gated residual."""
 		B, L, D = h.shape
 		q = F.normalize(self.w_q(self.norm_q(h)).view(B, L, self.h, self.dh).transpose(1, 2).float(), p=2, dim=-1, eps=1e-6)
@@ -615,9 +619,9 @@ class FastWeightCrossRead(nn.Module):
 		return self.gated(h, self.w_o(y))
 
 	def forward_cached_chunk(
-		self, h: torch.Tensor, prev_state: torch.Tensor, new_concepts: torch.Tensor,
-		rel_avail: torch.Tensor, next_state: torch.Tensor | None = None
-	) -> torch.Tensor:
+		self, h: Tensor, prev_state: Tensor, new_concepts: Tensor,
+		rel_avail: Tensor, next_state: Tensor | None = None
+	) -> Tensor:
 		"""Exact chunked prefill read when K>=1 concepts completed inside this byte chunk.
 
 		rel_avail[t] == 0 -> reads prev_state; rel_avail[t] == k >= 1 -> reads state after new_concepts[:, :k].
@@ -669,7 +673,7 @@ class FastWeightCrossRead(nn.Module):
 _mask_cache = {}
 
 
-def sliding_causal_mask(L: int, window: int, device) -> torch.Tensor:
+def sliding_causal_mask(L: int, window: int, device) -> Tensor:
 	"""Boolean mask [L, L]: True = may attend. Cached (bounded) — training reuses one shape per step."""
 	key = (L, window, str(device))
 	m = _mask_cache.get(key)
@@ -685,7 +689,7 @@ def sliding_causal_mask(L: int, window: int, device) -> torch.Tensor:
 
 def chunk_causal_mask(
 	q_len: int, kv_len: int, q_offset: int, kv_offset: int, window: int, device
-) -> torch.Tensor:
+) -> Tensor:
 	"""Boolean mask [q_len, kv_len] for chunked causal attention with optional sliding window."""
 	key = ("chunk", q_len, kv_len, q_offset, kv_offset, window, str(device))
 	m = _mask_cache.get(key)
@@ -713,11 +717,13 @@ def _cached_block_mask(key, make):
 	return bm
 
 
-def sliding_block_mask(B: int | None, H: int | None, L: int, window: int, device):
+def sliding_block_mask(L: int, window: int, device):
 	"""Flex BlockMask for sliding causal attention (broadcasts across B and H)."""
 	def make():
 		def mask_mod(b, h, q, kv):
 			d = q - kv
 			return (d >= 0) & (d < window)
+
 		return create_block_mask(mask_mod, None, None, L, L, device=device)
+
 	return _cached_block_mask(("slide", L, window, str(device)), make)

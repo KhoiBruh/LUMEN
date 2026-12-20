@@ -13,11 +13,13 @@ from .modules.core import CoreCache, LoopedCore
 from .modules.decoder import ByteDecoder
 from .modules.encoder import ByteEncoder
 from .modules.engram import compute_fixed_chunk_tokens, compute_patch_tokens, patch_token_from_bytes
-from .modules.patching import EntropyPatcher, EntropyPatcherCache, build_patcher
+from .modules.patcher import EntropyPatcher, EntropyPatcherCache, build_patcher
 
 
 def _init_weights(module: nn.Module):
 	for m in module.modules():
+		if getattr(m, "_lp_isolated_init", False):
+			continue
 		if isinstance(m, nn.Linear) and m.weight.requires_grad:
 			nn.init.normal_(m.weight, std=m.in_features ** -0.5)
 		elif isinstance(m, nn.Embedding) and m.weight.requires_grad and m.weight.shape[0] == 256:
@@ -139,6 +141,9 @@ class LumenModel(nn.Module):
 			if self.core.bypass_router and self.core.router is not None:
 				for p in self.core.router.parameters():
 					p.requires_grad_(False)
+			if self.core.bypass_latent_predictor and self.core.latent_predictor is not None:
+				for p in self.core.latent_predictor.parameters():
+					p.requires_grad_(False)
 			if self.decoder.bypass_fast_mem and self.decoder.fast_mem is not None:
 				for p in self.decoder.fast_mem.parameters():
 					p.requires_grad_(False)
@@ -241,10 +246,36 @@ class LumenModel(nn.Module):
 			and not self.core.bypass_router
 		)
 		if return_aux or want_mtp or want_ouro_aux:
+			lp = self.core.latent_predictor
+			lp_targets, lp_valid, lp_tokens = None, None, None
+			if (
+				return_aux
+				and lp is not None
+				and not self.core.bypass_latent_predictor
+				and lp.loss_weight > 0.0
+				and not self.kfill_no_grad_encoder
+				and self.core.kfill_no_grad_before < self.core.active_loops
+			):
+				lp_targets, lp_valid = self.encoder.pool_raw_targets(x, self.patcher, patch_ids, lp.steps)
+				if lp.mask_false_neg:
+					if patch_ids.ndim == 1:
+						lp_tokens = compute_fixed_chunk_tokens(
+							x, self.cfg.patch_size, self.cfg.max_patch_size, lowercase=False
+						)
+					else:
+						lp_tokens = compute_patch_tokens(
+							x, patch_ids, lp_targets.shape[1], self.cfg.max_patch_size, lowercase=False
+						)
 			if want_ouro_aux:
-				h, aux, h_rand = self.core(h0, return_aux=True, return_rand_state=True, tokens=tokens)
+				h, aux, h_rand = self.core(
+					h0, return_aux=True, return_rand_state=True, tokens=tokens,
+					lp_targets=lp_targets, lp_valid=lp_valid, lp_tokens=lp_tokens,
+				)
 			else:
-				h, aux = self.core(h0, return_aux=True, tokens=tokens)
+				h, aux = self.core(
+					h0, return_aux=True, tokens=tokens,
+					lp_targets=lp_targets, lp_valid=lp_valid, lp_tokens=lp_tokens,
+				)
 				h_rand = None
 			if want_ouro_aux and h_rand is not None:
 				rand_logits = self.decoder(h_bytes, h_rand, avail)
@@ -585,7 +616,7 @@ class BaselineModel(nn.Module):
 		if window <= 0 or T <= window:
 			mask, bm, is_causal = None, None, True
 		elif self.cfg.use_flex_attention and x.is_cuda and T >= 128 and (T % 128 == 0 or torch.compiler.is_compiling()):
-			mask, bm, is_causal = None, sliding_block_mask(None, None, T, window, x.device), False
+			mask, bm, is_causal = None, sliding_block_mask(T, window, x.device), False
 		else:
 			mask, bm, is_causal = sliding_causal_mask(T, window, x.device), None, False
 		for layer in self.layers:
@@ -693,25 +724,32 @@ def flops_per_byte(model: nn.Module) -> float:
 		enc = sum(p.numel() for p in model.encoder.parameters())
 		dec = sum(p.numel() for p in model.decoder.parameters())
 		sm = model.core.static_memory
+		lp = model.core.latent_predictor
+		lp_params = sum(p.numel() for p in lp.parameters()) if lp is not None else 0
+		lp_active = (
+			lp.active_params_estimate()
+			if (lp is not None and not model.core.bypass_latent_predictor)
+			else 0
+		)
 		avg_p = max(cfg.patch_size, 1)
 		if sm is not None and getattr(sm, "is_engram", False):
 			sm_params = sum(p.numel() for p in sm.parameters())
 			sparse_val = sm.embedding.weight.numel()
 			static_dense = sm_params - sparse_val
-			loop_core = sum(p.numel() for p in model.core.parameters()) - sm_params
+			loop_core = sum(p.numel() for p in model.core.parameters()) - sm_params - lp_params
 			engram_active = 0
 			if not model.core.bypass_pkm:
 				engram_active = sm.active_params_estimate()
-			core = (loop_core * model.core.active_loops + static_dense + engram_active) / avg_p
+			core = (loop_core * model.core.active_loops + static_dense + engram_active + lp_active) / avg_p
 			return 6 * (enc + dec + core)
 
 		pkm_val = sm.pkm_values.weight.numel() if sm is not None else 0
-		core_dense = sum(p.numel() for p in model.core.parameters()) - pkm_val
+		core_dense = sum(p.numel() for p in model.core.parameters()) - pkm_val - lp_params
 		# PKM compute per concept: 2 * n_subkeys * (dh/2) * h + topk * dh * h
 		pkm_active = 0
 		if sm is not None and not model.core.bypass_pkm:
 			pkm_active = sm.h * (sm.n * sm.dh + sm.topk * sm.dh)
-		core = (core_dense * model.core.active_loops + pkm_active) / avg_p
+		core = (core_dense * model.core.active_loops + pkm_active + lp_active) / avg_p
 		return 6 * (enc + dec + core)
 
 	return 6 * sum(p.numel() for p in model.parameters())

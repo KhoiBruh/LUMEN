@@ -164,7 +164,7 @@ def test_cache_reset_matches_fresh_forward(kind):
 def test_deltanet_intra_chunk_exact_equivalence():
 	"""Verify chunk-parallel WY/UT Gated DeltaNet matches exact sequential step-by-step recurrence + grads."""
 	from lumen.modules.common import FastWeightCrossRead
-	from lumen.modules.stubs import ContextMemory
+	from lumen.modules.memory import ContextMemory
 
 	torch.manual_seed(123)
 	cfg = tiny_cfg(d_core=32, n_heads_core=4, context_heads=2, context_chunk_size=5, context_intra_chunk=True)
