@@ -1,9 +1,6 @@
-# KLM
-A foundation to build optimized LMs (Language Models)
+# LUMEN (Latent Unified Memory & Execution Network)
 
-# LUMEN (Latent Unified Memory & Execution Network) architecture
-
-> **Current implementation: LUMEN v6.1** (branch `lumen`, commit `8e9fa5c`).
+> **Current implementation: LUMEN v6.3** (branch `lumen`, commit `8e9fa5c`).
 > Older generations (v1–v5.3) were removed from the tree and are archived under git tags `v1` … `v5.3`.
 > The *Technical Specification* below is the original design document; section 0 describes what the code actually implements today.
 
