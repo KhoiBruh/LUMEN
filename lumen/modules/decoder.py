@@ -122,7 +122,6 @@ class ByteDecoder(Module):
 			self.fast_mem = FastWeightCrossRead(
 				d, cfg.dec_fast_mem_heads, cfg.d_core,
 				chunk_size=cfg.dec_fast_mem_chunk, gate_init=cfg.memory_gate_init,
-				multiscale=cfg.dec_fast_mem_multiscale
 			)
 		self.bos = Parameter(torch.zeros(1, 1, cfg.d_core))
 		self.norm = RMSNorm(d)

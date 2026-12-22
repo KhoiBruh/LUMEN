@@ -115,10 +115,6 @@ def sample_byte(
 	return torch.multinomial(probs, 1)
 
 
-def _sample_byte(logits: Tensor, temperature: float, top_k: int) -> Tensor:
-	return sample_byte(logits, temperature=temperature, top_k=top_k)
-
-
 def _has_mtp(model) -> bool:
 	dec = getattr(model, "decoder", None)
 	return getattr(dec, "mtp", None) is not None and hasattr(model, "draft_mtp_step")

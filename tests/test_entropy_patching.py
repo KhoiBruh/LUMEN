@@ -133,7 +133,7 @@ def test_space_patcher_strict_causality(t):
 	cfg = tiny_cfg(
 		patcher="space", max_patch_size=6,
 		use_context_memory=True, context_chunk_size=4,
-		use_router=True, router_mode="ouro", core_loop_film=True,
+		use_router=True, core_loop_film=True,
 	)
 	m = LumenModel(cfg).eval()
 	text = b"The quick brown fox jumps over 123 lazy dogs! (a+b=42)\n"
@@ -150,7 +150,7 @@ def test_space_patcher_cached_exact_and_snapshot():
 	cfg = tiny_cfg(
 		patcher="space", max_patch_size=6,
 		use_context_memory=True, context_chunk_size=4,
-		use_router=True, router_mode="ouro", core_loop_film=True, mtp_steps=2,
+		use_router=True, core_loop_film=True, mtp_steps=2,
 	)
 	m = LumenModel(cfg).eval()
 	text = b"Compute: (37 + 48) * 3 = 255! Hello, world.\n"

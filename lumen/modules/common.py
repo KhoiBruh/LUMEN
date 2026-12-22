@@ -203,24 +203,6 @@ class Attention(Module):
 		y = F.scaled_dot_product_attention(q, k_view, v_view, attn_mask=mask, is_causal=is_causal)
 		return self.o(y.transpose(1, 2).reshape(B, L, self.n_heads * self.head_dim))
 
-	def append_kv(self, ctx: Tensor, cache: KVCache) -> None:
-		k, v = self.kv(ctx).chunk(2, dim=-1)
-		k, v = self._split(k), self._split(v)
-		if self.k_norm is not None:
-			k = self.k_norm(k)
-		cache.update(k, v)
-
-	def forward_cross_cached(
-		self, x: Tensor, cache: KVCache, mask: Tensor | None = None
-	) -> Tensor:
-		B, L, _ = x.shape
-		q = self._split(self.q(x))
-		if self.q_norm is not None:
-			q = self.q_norm(q)
-		k_view, v_view = cache.view()
-		y = F.scaled_dot_product_attention(q, k_view, v_view, attn_mask=mask, is_causal=False)
-		return self.o(y.transpose(1, 2).reshape(B, L, self.n_heads * self.head_dim))
-
 
 class Block(Module):
 	"""Pre-norm transformer block."""
@@ -394,7 +376,7 @@ class FastWeightCrossRead(Module):
 
 	def __init__(
 		self, dim: int, n_heads: int, ctx_dim: int,
-		chunk_size: int = 64, gate_init: float = 0.1, multiscale: bool = False
+		chunk_size: int = 64, gate_init: float = 0.1
 	):
 		super().__init__()
 		assert dim % n_heads == 0
@@ -402,7 +384,6 @@ class FastWeightCrossRead(Module):
 		self.h = n_heads
 		self.dh = dim // n_heads
 		self.chunk_size = chunk_size
-		self.multiscale = multiscale
 
 		# 2D projections -> Muon; decay/strength/gate -> AdamW (see lumen/optim.py).
 		self.norm_q = RMSNorm(dim)
@@ -413,25 +394,8 @@ class FastWeightCrossRead(Module):
 		self.w_o = Linear(dim, dim, bias=False)
 		self.decay_proj = Linear(ctx_dim, n_heads, bias=True)
 		self.strength_proj = Linear(ctx_dim, n_heads, bias=True)
-		if multiscale:
-			# Half unconstrained (short/mid-range), half log-spaced long-range floors (0.985..0.996/concept).
-			n_short = n_heads // 2
-			n_long = n_heads - n_short
-			if n_long == 1:
-				long_floors = [0.992]
-			else:
-				# Log-spaced (1 - alpha_min) from 0.015 down to 0.004 -> half-lives ~180B to ~700B+ at floor.
-				r0, r1 = 0.015, 0.004
-				long_floors = [1.0 - r0 * ((r1 / r0) ** (i / (n_long - 1))) for i in range(n_long)]
-			floors = [0.0] * n_short + long_floors
-			self.register_buffer("alpha_min", torch.tensor(floors, dtype=torch.float32), persistent=False)
-			with torch.no_grad():
-				for i, a_min in enumerate(floors):
-					self.decay_proj.bias[i] = 0.0 if a_min > 0.0 else 2.0
-		else:
-			self.register_buffer("alpha_min", None, persistent=False)
-			# Softcap 8.0 lets per-concept alpha reach 0.99966 (half-life ~2000 concepts / ~8k bytes).
-			init.constant_(self.decay_proj.bias, 4.0)
+		# Softcap 8.0 lets per-concept alpha reach 0.99966 (half-life ~2000 concepts / ~8k bytes).
+		init.constant_(self.decay_proj.bias, 4.0)
 		init.constant_(self.strength_proj.bias, -1.0)
 		self.gated = GatedResidual(dim, initial=gate_init)
 		self._last_stats: dict[str, float] = {}
@@ -439,12 +403,7 @@ class FastWeightCrossRead(Module):
 
 	def _compute_log_alpha(self, alpha_logits: Tensor) -> Tensor:
 		"""alpha_logits [B, C, H] (FP32, softcapped in [-8, 8]) -> log(alpha_t) [B, C, H] (FP32)."""
-		if not self.multiscale:
-			return F.logsigmoid(alpha_logits)
-		a_min = self.alpha_min.view(1, 1, self.h)
-		one_minus = 1.0 - a_min
-		log_floored = torch.log1p(-one_minus * torch.sigmoid(-alpha_logits))
-		return torch.where(a_min == 0.0, F.logsigmoid(alpha_logits), log_floored)
+		return F.logsigmoid(alpha_logits)
 
 	def init_state(self, batch_size: int, device) -> Tensor:
 		return torch.zeros(batch_size, self.h, self.dh, self.dh, device=device, dtype=torch.float32)
@@ -514,11 +473,6 @@ class FastWeightCrossRead(Module):
 					beta_mean=float(beta_raw[:, :C].mean()),
 					gate_rms=float(self.gated.gate.float().pow(2).mean().sqrt()),
 				)
-				if self.multiscale:
-					n_short = self.h // 2
-					if n_short > 0:
-						stats["alpha_short"] = float(alpha_vals[:, :, :n_short].mean())
-					stats["alpha_long"] = float(alpha_vals[:, :, n_short:].mean())
 				self._last_stats = stats
 
 		return torch.stack(s_prevs, dim=1), k, torch.stack(u_effs, dim=1), g, state, Lc

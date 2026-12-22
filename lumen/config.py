@@ -31,7 +31,6 @@ class ModelConfig:
 	dec_fast_mem_layer: int = -1  # >=0: add O(T), O(1)-state Gated DeltaNet FastWeightCrossRead after this layer
 	dec_fast_mem_heads: int = 4  # heads for FastWeightCrossRead (d_lang=512, H=4 -> dh=128, 256KB state)
 	dec_fast_mem_chunk: int = 64  # concept chunk size for WY/UT parallelization (exact, invariant to chunk size)
-	dec_fast_mem_multiscale: bool = False  # True: pin half of heads to long-range decay floors (0.985..0.996/concept)
 	dec_global_layer: int = -1  # >=0: use full causal byte attention on this decoder layer (hybrid local:global, 0 extra params)
 	mtp_steps: int = 0  # >0: DeepSeek-V3 style sequential Multi-Byte Prediction steps (K extra bytes for lossless self-speculative decode)
 	mtp_loss_weight: float = 0.25  # auxiliary CE loss weight for MTP heads during training
@@ -40,7 +39,7 @@ class ModelConfig:
 	use_flex_attention: bool = False  # compiled sliding masks via FlexAttention (SDPA fallback when eager)
 	tie_embeddings: bool = False
 
-	# Reasoning core (residual loop + monotonic MoR + post-core static memory PKM/Engram + loop-0 ContextMemory)
+	# Reasoning core (Ouro looped core + post-core static memory PKM/Engram + loop-0 ContextMemory)
 	d_core: int = 256
 	n_heads_core: int = 4
 	core_layers: int = 2  # layers in the shared block
@@ -82,12 +81,9 @@ class ModelConfig:
 	# Contextual memory (Fast Weights / Gated DeltaNet, runs at loop 0)
 	context_chunk_size: int = 64
 	context_heads: int = 0  # 0 = use n_heads_core
-	context_intra_chunk: bool = False  # True: exact per-concept Gated DeltaNet with intra-chunk causality (zero blind spot)
 	core_window: int = 0  # 0 = full causal attention over concepts; >0 = sliding window in concepts
-	# MoR halting router (monotonic survival: loop 0 always runs, survival s^r = s^{r-1} * p^r)
-	router_mode: str = "residual"  # "residual" (v6.1 legacy) | "ouro" (PonderNet ST + KL prior + cumulative-survival early-exit)
+	# Ouro halting router (PonderNet ST + KL prior + cumulative-survival early-exit; loop 0 always runs)
 	router_ponder_weight: float = 1e-3
-	router_balance_weight: float = 1e-2
 	router_target_depth: float = 0.0  # 0 = auto 0.75 * n_loops
 	router_threshold: float = 0.0  # 0 = soft routing in eval; >0 = hard early exit tau in eval/inference
 	ouro_kl_weight: float = 1e-2  # PonderNet KL(q || Geometric(1/target_depth)) weight

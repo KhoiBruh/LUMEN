@@ -20,7 +20,6 @@ class HaltingRouter(Module):
 		self.proj = Linear(cfg.d_core, 1, bias=True)
 		init.constant_(self.proj.bias, 1.0)  # sigmoid(1) ~ 0.73 initial execution prob
 		self.ponder_weight = cfg.router_ponder_weight
-		self.balance_weight = cfg.router_balance_weight
 		self.kl_weight = getattr(cfg, "ouro_kl_weight", 1e-2)
 		self.target_depth = cfg.router_target_depth if cfg.router_target_depth > 0 else 0.75 * cfg.n_loops
 		self.threshold = cfg.router_threshold
@@ -31,36 +30,6 @@ class HaltingRouter(Module):
 		logits = self.proj(self.norm(z)).squeeze(-1).float()  # [B, C]
 		logits = 4.0 * torch.tanh(logits / 4.0)  # prevent dead 0/1 saturation
 		return torch.sigmoid(logits)
-
-	def compute_aux_loss(self, ps: list[Tensor], valid_mask: Tensor | None = None) -> Tensor:
-		p_stack = torch.stack(ps, dim=0)  # [R, B, C]
-		depth = p_stack.sum(dim=0)  # [B, C]
-		if valid_mask is not None:
-			m = valid_mask.to(depth.dtype)
-			denom = m.sum().clamp(min=1.0)
-			mean_depth = (depth * m).sum() / denom
-		else:
-			mean_depth = depth.mean()
-		ponder = self.ponder_weight * mean_depth
-		balance = self.balance_weight * (mean_depth - self.target_depth).pow(2)
-		aux = ponder + balance
-
-		if self.collect_stats and not compiler.is_compiling():
-			with torch.no_grad():
-				if valid_mask is not None and bool(valid_mask.any()):
-					d_valid = depth[valid_mask]
-					std_d = float(d_valid.std()) if d_valid.numel() > 1 else 0.0
-				else:
-					std_d = float(depth.std())
-				self._last_stats = dict(
-					mean_depth=float(mean_depth),
-					std_depth=std_d,
-					min_p=float(p_stack.min()),
-					max_p=float(p_stack.max()),
-					aux_loss=float(aux),
-				)
-
-		return aux
 
 	def compute_ponder_kl(
 		self, q_list: list[Tensor], valid_mask: Tensor | None = None

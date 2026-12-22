@@ -69,16 +69,18 @@ def test_hard_exit_freezes_concepts():
 	with torch.no_grad():
 		m(x)
 	st = m.core.router.health_stats()
-	# Monotonic MoR: loop 0 always runs; initial p ~ 0.73 < 0.99 => concepts exit after loop 0, mean_depth == 1.0.
-	assert st["mean_depth"] == 1.0
+	# Ouro: loop 0 always runs; initial p ~ 0.73 < 0.99 => concepts exit after loop 0, mean_depth ~ 1.0 (clamp eps 1e-7).
+	assert st["mean_depth"] == pytest.approx(1.0, abs=1e-4)
 
 
 def test_router_grad_ckpt_and_optimizer_step():
 	cfg = tiny_cfg(use_context_memory=True, context_chunk_size=4, use_router=True)
 	m = LumenModel(cfg).train()
 	x = torch.randint(0, 256, (2, 32))
+	torch.manual_seed(99)
 	a, aux_a = m(x, return_aux=True)
 	m.set_grad_ckpt(True)
+	torch.manual_seed(99)
 	b, aux_b = m(x, return_aux=True)
 	assert torch.allclose(a, b, atol=1e-6)
 	assert torch.allclose(aux_a, aux_b, atol=1e-6)
@@ -100,7 +102,7 @@ def test_router_grad_ckpt_and_optimizer_step():
 def test_ouro_router_and_loop_film_causality(threshold):
 	cfg = tiny_cfg(
 		use_context_memory=True, context_chunk_size=4,
-		use_router=True, router_mode="ouro", router_threshold=threshold,
+		use_router=True, router_threshold=threshold,
 		core_loop_film=True, n_loops=4,
 	)
 	m = LumenModel(cfg).eval()
@@ -120,7 +122,7 @@ def test_ouro_router_and_loop_film_causality(threshold):
 
 def test_ouro_cached_equivalence_and_real_compute_skip():
 	cfg = tiny_cfg(
-		use_router=True, router_mode="ouro", router_threshold=0.0,
+		use_router=True, router_threshold=0.0,
 		core_loop_film=True, n_loops=4,
 	)
 	m = LumenModel(cfg).eval()
@@ -155,7 +157,7 @@ def test_ouro_cached_equivalence_and_real_compute_skip():
 
 
 def test_loop_film_optim_and_grad():
-	cfg = tiny_cfg(use_router=True, router_mode="ouro", core_loop_film=True, n_loops=4)
+	cfg = tiny_cfg(use_router=True, core_loop_film=True, n_loops=4)
 	m = LumenModel(cfg).train()
 	muon, adamw = split_params(m)
 	adam_names = {n for n, _ in adamw}
@@ -170,7 +172,7 @@ def test_loop_film_optim_and_grad():
 
 def test_ouro_router_train_eval_and_cached():
 	cfg = tiny_cfg(
-		use_router=True, router_mode="ouro", core_loop_film=True,
+		use_router=True, core_loop_film=True,
 		ouro_kl_weight=2e-2, ouro_aux_weight=0.25, n_loops=4, mtp_steps=2,
 	)
 	m = LumenModel(cfg).train()

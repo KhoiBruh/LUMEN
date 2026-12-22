@@ -8,54 +8,6 @@ from lumen.modules.memory import ContextMemory
 from lumen.optim import build_optimizers, split_params
 
 
-def test_wy_write_matches_sequential_delta_rule():
-	"""Chunk-parallel WY/UT update must match sequential step-by-step delta rule exactly."""
-	cfg = tiny_cfg(use_context_memory=True, context_chunk_size=8)
-	cm = ContextMemory(cfg).eval()
-	B, Lc, D = 2, 8, cfg.d_core
-	h = torch.randn(B, Lc, D)
-	state0 = torch.randn(B, cm.h, cm.dh, cm.dh) * 0.1
-
-	with torch.no_grad():
-		s_wy = cm.write(h, state0)
-
-		# Naive sequential reference
-		hn = cm.write_norm(h)
-		k = F.normalize(cm.w_k(hn).view(B, Lc, cm.h, cm.dh).transpose(1, 2).float(), p=2, dim=-1, eps=1e-6)
-		v = F.rms_norm(cm.w_v(hn).view(B, Lc, cm.h, cm.dh).transpose(1, 2).float(), (cm.dh,), eps=1e-6)
-		alpha = torch.sigmoid(4.0 * torch.tanh(cm.decay_proj(hn.mean(dim=1)).float() / 4.0))
-		beta = torch.sigmoid(4.0 * torch.tanh(cm.strength_proj(hn).float() / 4.0)).transpose(1, 2)
-
-		s_seq = state0.float() * alpha[:, :, None, None]
-		for t in range(Lc):
-			kt = k[:, :, t, :]  # [B, H, dh]
-			vt = v[:, :, t, :]  # [B, H, dh]
-			bt = beta[:, :, t, None, None]  # [B, H, 1, 1]
-			pred = torch.einsum("bhij,bhi->bhj", s_seq, kt)  # S^T k_t
-			s_seq = s_seq + bt * torch.einsum("bhi,bhj->bhij", kt, vt - pred)
-
-	assert torch.allclose(s_wy, s_seq, atol=1e-5, rtol=1e-5)
-
-
-@pytest.mark.parametrize("C", [16, 10])
-def test_batched_forward_matches_chunk_by_chunk_read_write(C):
-	"""Batched chunk-parallel forward(z) must match sequential chunk read+write exactly."""
-	cfg = tiny_cfg(use_context_memory=True, context_chunk_size=4)
-	cm = ContextMemory(cfg).eval()
-	z = torch.randn(2, C, cfg.d_core)
-	with torch.no_grad():
-		y_batched = cm(z)
-		state = cm.init_state(2, z.device)
-		outs = []
-		for start in range(0, C, 4):
-			zc = z[:, start : min(start + 4, C)]
-			outs.append(cm.read(zc, state))
-			if start + 4 < C:
-				state = cm.write(zc, state)
-		y_seq = torch.cat(outs, dim=1)
-	assert torch.allclose(y_batched, y_seq, atol=1e-5, rtol=1e-5)
-
-
 @pytest.mark.parametrize("core_window", [0, 6])
 def test_chunked_kv_cache_matches_unchunked_core(core_window):
 	"""With context gate=0, chunked LoopedCore must match unchunked LoopedCore exactly."""
@@ -125,7 +77,7 @@ def test_context_memory_stability_over_many_chunks():
 	with torch.no_grad():
 		for _ in range(32):
 			h = torch.randn(2, 8, cfg.d_core)
-			state = cm.write(h, state)
+			_, state = cm.forward_with_state(h, state)
 			assert torch.isfinite(state).all()
 	assert state.norm(dim=(-2, -1)).max().item() < 1e3
 

@@ -167,7 +167,7 @@ def test_deltanet_intra_chunk_exact_equivalence():
 	from lumen.modules.memory import ContextMemory
 
 	torch.manual_seed(123)
-	cfg = tiny_cfg(d_core=32, n_heads_core=4, context_heads=2, context_chunk_size=5, context_intra_chunk=True)
+	cfg = tiny_cfg(d_core=32, n_heads_core=4, context_heads=2, context_chunk_size=5)
 	cm = ContextMemory(cfg).eval()
 
 	# Non-multiple of chunk_size (C=13, Lc=5 -> 3 chunks with pad=2)
@@ -187,54 +187,48 @@ def test_deltanet_intra_chunk_exact_equivalence():
 	out_par.sum().backward()
 	assert z.grad is not None and torch.isfinite(z.grad).all()
 
-	# FastWeightCrossRead (both uniform and multiscale): 2D dynamic avail vs step-by-step reference
-	for ms in (False, True):
-		fm = FastWeightCrossRead(dim=32, n_heads=4, ctx_dim=40, chunk_size=5, multiscale=ms).eval()
-		h = torch.randn(2, 37, 32, requires_grad=True)
-		ctx = torch.randn(2, 13, 40, requires_grad=True)
-		# Dynamic monotonic 2D avail in [0, 12]
-		avail_2d = torch.tensor([
-			[0, 0, 1, 1, 1, 2, 3, 3, 4, 4, 4, 5, 5, 5, 5, 6, 6, 7, 7, 7, 8, 8, 9, 9, 9, 9, 10, 10, 10, 11, 11, 11, 11, 12, 12, 12, 12],
-			[0, 1, 1, 2, 2, 2, 2, 3, 3, 4, 5, 5, 6, 6, 6, 7, 7, 7, 7, 8, 8, 8, 9, 9, 10, 10, 10, 10, 11, 11, 12, 12, 12, 12, 12, 12, 12],
-		], dtype=torch.long)
+	# FastWeightCrossRead: 2D dynamic avail vs step-by-step reference
+	fm = FastWeightCrossRead(dim=32, n_heads=4, ctx_dim=40, chunk_size=5).eval()
+	h = torch.randn(2, 37, 32, requires_grad=True)
+	ctx = torch.randn(2, 13, 40, requires_grad=True)
+	# Dynamic monotonic 2D avail in [0, 12]
+	avail_2d = torch.tensor([
+		[0, 0, 1, 1, 1, 2, 3, 3, 4, 4, 4, 5, 5, 5, 5, 6, 6, 7, 7, 7, 8, 8, 9, 9, 9, 9, 10, 10, 10, 11, 11, 11, 11, 12, 12, 12, 12],
+		[0, 1, 1, 2, 2, 2, 2, 3, 3, 4, 5, 5, 6, 6, 6, 7, 7, 7, 7, 8, 8, 8, 9, 9, 10, 10, 10, 10, 11, 11, 12, 12, 12, 12, 12, 12, 12],
+	], dtype=torch.long)
 
-		out_fm = fm(h, ctx, avail_2d)
-		if ms:
-			st_fm = fm.health_stats()
-			assert st_fm["alpha_long"] >= 0.985, f"long head decayed below floor: {st_fm}"
+	out_fm = fm(h, ctx, avail_2d)
 
-		# Step-by-step ground truth: build S_0..S_12 sequentially, read S_{avail[b, t]}
-		states = []
-		s = fm.init_state(2, h.device)
-		for c in range(13):
-			s = fm.write_steps(ctx[:, c : c + 1], s)
-			states.append(s)
-		ref = torch.zeros_like(h)
-		for b in range(2):
-			for t in range(37):
-				a = int(avail_2d[b, t].item())
-				ref[b : b + 1, t : t + 1] = fm.read_state(h[b : b + 1, t : t + 1], states[a][b : b + 1])
+	# Step-by-step ground truth: build S_0..S_12 sequentially, read S_{avail[b, t]}
+	states = []
+	s = fm.init_state(2, h.device)
+	for c in range(13):
+		s = fm.write_steps(ctx[:, c : c + 1], s)
+		states.append(s)
+	ref = torch.zeros_like(h)
+	for b in range(2):
+		for t in range(37):
+			a = int(avail_2d[b, t].item())
+			ref[b : b + 1, t : t + 1] = fm.read_state(h[b : b + 1, t : t + 1], states[a][b : b + 1])
 
-		assert torch.allclose(out_fm, ref, atol=1e-4), f"fm(ms={ms}) max diff={(out_fm - ref).abs().max().item()}"
-		out_fm.sum().backward()
-		assert h.grad is not None and torch.isfinite(h.grad).all()
-		assert ctx.grad is not None and torch.isfinite(ctx.grad).all()
+	assert torch.allclose(out_fm, ref, atol=1e-4), f"fm max diff={(out_fm - ref).abs().max().item()}"
+	out_fm.sum().backward()
+	assert h.grad is not None and torch.isfinite(h.grad).all()
+	assert ctx.grad is not None and torch.isfinite(ctx.grad).all()
 
 
 @pytest.mark.parametrize("patcher", ["fixed", "entropy"])
-@pytest.mark.parametrize("multiscale", [False, True])
-def test_kv_cache_and_causality_lumen_full(patcher, multiscale):
-	"""Latest LUMEN: multihead pooling + MultiSlotLocalCross(K=4) + FastWeightCrossRead + ContextMemory + monotonic MoR."""
+def test_kv_cache_and_causality_lumen_full(patcher):
+	"""Latest LUMEN: multihead pooling + MultiSlotLocalCross(K=4) + FastWeightCrossRead + ContextMemory + Ouro."""
 	from lumen.optim import split_params
 
 	cfg = tiny_cfg(
 		patcher=patcher, entropy_threshold=7.95, entropy_delta=0.05, max_patch_size=5,
 		dec_multi_slot_layer=1, dec_multi_slot_k=4,
 		dec_fast_mem_layer=2, dec_fast_mem_heads=2, dec_fast_mem_chunk=3,
-		dec_fast_mem_multiscale=multiscale, dec_global_layer=1,
+		dec_global_layer=1,
 		beta_init=0.1,
 		use_context_memory=True, context_chunk_size=3, context_heads=2,
-		context_intra_chunk=(not multiscale),
 		use_router=True,
 		local_window=12, core_window=4, enc_layers=2, dec_layers=3, core_layers=2, n_loops=4,
 	)
@@ -273,8 +267,10 @@ def test_kv_cache_and_causality_lumen_full(patcher, multiscale):
 
 	# 2. Grad ckpt match
 	m.train()
+	torch.manual_seed(99)
 	y_no_ckpt = m(x)
 	m.set_grad_ckpt(True)
+	torch.manual_seed(99)
 	y_ckpt = m(x)
 	assert torch.allclose(y_no_ckpt, y_ckpt, atol=1e-4)
 	m.set_grad_ckpt(False)
@@ -305,7 +301,7 @@ def test_cache_snapshot_and_restore_exact(patcher):
 		dec_multi_slot_layer=0, dec_multi_slot_k=2,
 		dec_fast_mem_layer=1, dec_fast_mem_heads=2, dec_fast_mem_chunk=3,
 		dec_global_layer=2,
-		use_context_memory=True, context_chunk_size=3, context_heads=2, context_intra_chunk=True,
+		use_context_memory=True, context_chunk_size=3, context_heads=2,
 		use_router=True, local_window=12, enc_layers=2, dec_layers=3, core_layers=2, n_loops=3,
 	)
 	m = build_model(cfg).eval()
@@ -337,7 +333,7 @@ def test_mtp_training_and_lossless_speculative_decoding(patcher):
 		dec_fast_mem_layer=1, dec_fast_mem_heads=2, dec_fast_mem_chunk=3,
 		dec_global_layer=2,
 		mtp_steps=3, mtp_loss_weight=0.25, mtp_hidden_mult=1.0,
-		use_context_memory=True, context_chunk_size=3, context_heads=2, context_intra_chunk=True,
+		use_context_memory=True, context_chunk_size=3, context_heads=2,
 		use_router=True, local_window=12, enc_layers=2, dec_layers=3, core_layers=2, n_loops=3,
 		max_seq_len=64,
 	)

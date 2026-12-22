@@ -259,7 +259,6 @@ class LumenModel(Module):
 		want_ouro_aux = (
 			self.training
 			and mtp_targets is not None
-			and getattr(self.cfg, "router_mode", "residual") == "ouro"
 			and getattr(self.cfg, "ouro_aux_weight", 0.0) > 0.0
 			and self.core.router is not None
 			and not self.core.bypass_router

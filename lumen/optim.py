@@ -211,9 +211,6 @@ def is_sparse_static_param(model: Module, name: str) -> bool:
 	return name.endswith("static_memory.pkm_values.weight")
 
 
-_is_sparse_pkm_param = is_sparse_static_param
-
-
 def split_params(model: Module):
 	muon, adamw = [], []
 	for name, p in model.named_parameters():

@@ -28,8 +28,8 @@ def _lp_cfg(patcher: str = "space", **kw):
 		dec_global_layer=1, dec_layers=2, enc_layers=1, core_layers=2,
 		local_window=12, core_window=4, n_loops=3, beta_init=0.5,
 		core_loop_film=True,
-		use_context_memory=True, context_chunk_size=3, context_heads=2, context_intra_chunk=True,
-		use_router=True, router_mode="ouro", router_threshold=0.0,
+		use_context_memory=True, context_chunk_size=3, context_heads=2,
+		use_router=True, router_threshold=0.0,
 		use_latent_predictor=True, lp_steps=3, lp_loss_weight=0.1,
 		lp_hidden_mult=1.0, lp_hook_loop=0, lp_feedback=True, lp_temp=0.1, lp_decay=0.5,
 	)
@@ -44,12 +44,12 @@ def _lp_cfg(patcher: str = "space", **kw):
 @pytest.mark.parametrize("patcher", ["fixed", "space", "entropy"])
 @pytest.mark.parametrize("lp_hook_loop", [0, 1, -1])
 @pytest.mark.parametrize("lp_feedback", [False, True])
-@pytest.mark.parametrize("router_mode,threshold", [("residual", 0.0), ("ouro", 0.0), ("ouro", 0.5)])
-def test_latent_predictor_strict_byte_causality(patcher, lp_hook_loop, lp_feedback, router_mode, threshold):
+@pytest.mark.parametrize("threshold", [0.0, 0.5])
+def test_latent_predictor_strict_byte_causality(patcher, lp_hook_loop, lp_feedback, threshold):
 	torch.manual_seed(0)
 	cfg = _lp_cfg(
 		patcher=patcher, lp_hook_loop=lp_hook_loop, lp_feedback=lp_feedback,
-		router_mode=router_mode, router_threshold=threshold,
+		router_threshold=threshold,
 	)
 	m = LumenModel(cfg).eval()
 	T = 32 if patcher == "fixed" else 36
@@ -60,7 +60,7 @@ def test_latent_predictor_strict_byte_causality(patcher, lp_hook_loop, lp_feedba
 			x2 = x.clone()
 			x2[0, t] = (x2[0, t] + 1) % 256
 			mut = m(x2)
-			assert torch.allclose(mut[:, :t], base[:, :t], atol=1e-5), (patcher, lp_hook_loop, lp_feedback, router_mode, threshold, t)
+			assert torch.allclose(mut[:, :t], base[:, :t], atol=1e-5), (patcher, lp_hook_loop, lp_feedback, threshold, t)
 			assert not torch.allclose(mut[:, t:], base[:, t:]), t
 
 
@@ -122,7 +122,7 @@ def test_latent_predictor_cached_matches_parallel(lp_hook_loop, lp_feedback):
 	m = LumenModel(_lp_cfg(
 		patcher="space", entropy_max_concepts=0,
 		lp_hook_loop=lp_hook_loop, lp_feedback=lp_feedback,
-		router_mode="ouro", router_threshold=0.0,
+		router_threshold=0.0,
 	)).eval()
 	x = torch.randint(0, 256, (1, 36))
 	with torch.no_grad():
@@ -141,7 +141,7 @@ def test_latent_predictor_ouro_hard_exit_mixed_concepts_cached_parity(lp_hook_lo
 	m = LumenModel(_lp_cfg(
 		patcher="space", entropy_max_concepts=16, n_loops=3,
 		lp_hook_loop=lp_hook_loop, lp_feedback=True,
-		router_mode="ouro", router_threshold=0.72,
+		router_threshold=0.72,
 	)).eval()
 	x = torch.randint(0, 256, (1, 36))
 	probs = []

@@ -121,8 +121,8 @@ def test_engram_forward_shapes_and_stats():
 def _strict_engram_cfg(patcher: str, **kw) -> ModelConfig:
 	base = dict(
 		patcher=patcher, max_patch_size=5, entropy_max_concepts=8,
-		use_context_memory=True, context_chunk_size=3, context_intra_chunk=True,
-		use_router=True, router_mode="ouro", router_threshold=0.5,
+		use_context_memory=True, context_chunk_size=3,
+		use_router=True, router_threshold=0.5,
 		dec_multi_slot_layer=1, dec_multi_slot_k=2,
 		dec_fast_mem_layer=1, dec_fast_mem_heads=2, dec_fast_mem_chunk=3,
 		dec_global_layer=1, dec_layers=2, enc_layers=1, core_layers=2,

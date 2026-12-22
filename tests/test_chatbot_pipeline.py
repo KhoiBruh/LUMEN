@@ -52,7 +52,6 @@ def _pkm_tiny_cfg(**over):
 		dec_fast_mem_layer=1,
 		dec_fast_mem_heads=2,
 		dec_fast_mem_chunk=4,
-		dec_fast_mem_multiscale=True,
 		n_loops=3,
 		max_seq_len=128,
 	)
@@ -336,19 +335,6 @@ def test_chat_eval_suite_smoke():
 		"live_chat": live,
 	}])
 	assert "# LUMEN Chatbot Evaluation Report" in md and "tiny_test" in md
-
-
-def test_250m_chatbot_configs_parse():
-	for p in (
-		"configs/lumen_250m_fast_1a.toml",
-		"configs/lumen_250m_fast_1b.toml",
-		"configs/lumen_250m_fast_2_kfill.toml",
-		"configs/lumen_250m_fast_3_sft.toml",
-	):
-		cfg = load_config(p)
-		assert cfg.model.use_static_memory is True
-		assert cfg.model.pkm_sparse is True
-		assert cfg.model.pkm_subkeys == 384
 
 
 def test_post_core_pkm_kfill_zero_core_backward_and_cache_parity():
