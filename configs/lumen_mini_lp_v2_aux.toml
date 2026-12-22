@@ -1,0 +1,37 @@
+# Mini LUMEN v6.3 + LatentPredictor v2 Aux-Only (collision-masked InfoNCE, 0 inference overhead)
+# Paired against lumen_mini_ouro_space.toml & lumen_mini_lp_v2_post.toml (RTX 3050 4GB).
+[model]
+d_lang = 224
+dec_layers = 3
+local_window = 128
+patcher = "space"
+max_patch_size = 12
+dec_multi_slot_layer = 1
+dec_fast_mem_layer = 2
+dec_fast_mem_chunk = 32
+dec_global_layer = 2
+mtp_steps = 3
+ffn_mult = 2.6667
+core_loop_film = true
+use_context_memory = true
+context_chunk_size = 32
+context_heads = 4
+use_router = true
+router_target_depth = 2.5
+use_latent_predictor = true
+lp_feedback = false
+
+[train]
+train_bytes = 25_000_000
+val_bytes = 1_000_000
+seq_len = 512
+batch_size = 12
+steps = 600
+warmup = 80
+weight_decay = 0.05
+lr_schedule = "wsd"
+cooldown_ratio = 0.25
+eval_every = 200
+eval_batches = 25
+save_every = 600
+out_dir = "runs/lumen_mini_lp_v2_aux"

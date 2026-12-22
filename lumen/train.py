@@ -1,5 +1,5 @@
 """Training loop for Pretrain, Knowledge-Fill, and SFT:
-    python -m lumen.train configs/lumen_250m_pretrain.toml [--resume] [--init-from path] [--steps N]
+    python -m lumen.train configs/lumen_40m_ouro_space.toml [--resume] [--init-from path] [--steps N]
 """
 from __future__ import annotations
 

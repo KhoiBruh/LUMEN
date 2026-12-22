@@ -1,7 +1,7 @@
 """Interactive multi-turn Chat CLI & reusable ChatSession with persistent KV-cache + Fast Weights.
 
 Usage:
-    python -m lumen.chat configs/lumen_250m_sft.toml runs/lumen_250m_sft/model.safetensors
+    python -m lumen.chat configs/lumen_40m_ouro_sft_think.toml runs/lumen_40m_ouro_sft_think/model.safetensors
 """
 from __future__ import annotations
 

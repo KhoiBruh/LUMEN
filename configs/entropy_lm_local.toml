@@ -1,11 +1,8 @@
-# Local-window byte LM (~3.35M params, baseline_window=32 bytes) for symmetric BLT EntropyPatcher.
-# Short 32-byte window ensures repeated entities/numbers at arbitrary document distances always get
-# IDENTICAL patch boundaries (prevents the patcher itself from absorbing long-range induction!).
+# Local-window byte LM (~3.35M params, baseline_window=32) for symmetric BLT EntropyPatcher.
+# Short 32-byte window keeps patch boundaries identical across repeated entities at long distances.
 [model]
 model_type = "baseline"
-d_model = 256
 n_layers = 4
-n_heads = 4
 baseline_window = 32
 use_flex_attention = true
 max_seq_len = 4096
@@ -16,14 +13,11 @@ train_bytes = 500_000_000
 val_bytes = 5_000_000
 seq_len = 2048
 batch_size = 32
-grad_accum = 1
 steps = 2000
 warmup = 150
-learn_rate = 3e-3
 weight_decay = 0.05
 lr_schedule = "wsd"
 cooldown_ratio = 0.3
-grad_ckpt = false
 compile = true
 eval_every = 500
 eval_batches = 40

@@ -5,9 +5,8 @@
 
 Usage:
     python -m lumen.chat_eval \
-        --models pretrain:configs/lumen_250m_pretrain.toml:runs/lumen_250m_pretrain/model.safetensors \
-                 kfill:configs/lumen_250m_kfill.toml:runs/lumen_250m_kfill/model.safetensors \
-                 sft:configs/lumen_250m_sft.toml:runs/lumen_250m_sft/model.safetensors \
+        --models base:configs/lumen_40m_ouro.toml:runs/lumen_40m_ouro/model.safetensors \
+                 sft:configs/lumen_40m_ouro_sft_think.toml:runs/lumen_40m_ouro_sft_think/model.safetensors \
         --out runs/chat_eval
 """
 from __future__ import annotations

@@ -3,7 +3,7 @@
 Usage:
     python -m lumen.benchmark \
         --models baseline_40m:configs/baseline_40m.toml:runs/baseline_40m/model.safetensors \
-                 lumen_40m_blt:configs/lumen_40m_blt.toml:runs/lumen_40m_blt/model.safetensors \
+                 lumen_40m_ouro:configs/lumen_40m_ouro.toml:runs/lumen_40m_ouro/model.safetensors \
         --out runs/benchmark_40m
 """
 from __future__ import annotations
