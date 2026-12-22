@@ -105,6 +105,7 @@ class ModelConfig:
 	lp_mask_false_neg: bool = True  # mask duplicate lexical patch tokens in InfoNCE negatives
 	lp_temp: float = 0.1  # InfoNCE temperature tau
 	lp_decay: float = 0.5  # geometric horizon discount gamma^(m-1) across m=1..M
+	lp_infonce_mode: str = "batch"  # "batch" ([B*C, B*C]) | "sample" ([B, C, C] via bmm, ~32x lower VRAM at 40M)
 	bypass_latent_predictor: bool = False  # fast-stage bypass keeping weights in checkpoint
 
 	# Baseline (dense causal byte transformer)

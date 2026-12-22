@@ -72,6 +72,9 @@ class LatentPredictor(Module):
 		self.mask_false_neg = bool(getattr(cfg, "lp_mask_false_neg", True))
 		self.temp = float(cfg.lp_temp)
 		self.decay = float(cfg.lp_decay)
+		self.infonce_mode = str(getattr(cfg, "lp_infonce_mode", "batch"))
+		if self.infonce_mode not in ("batch", "sample"):
+			raise ValueError(f"Unknown lp_infonce_mode: {self.infonce_mode!r}")
 
 		cpu_state = torch.get_rng_state()
 		lp_seed = int.from_bytes(bytes(cpu_state[:8].tolist()), "little") ^ 0x9E3779B97F4A7C15
@@ -152,6 +155,9 @@ class LatentPredictor(Module):
 		device = preds.device
 		if valid_mask is None:
 			valid_mask = torch.ones((B, C), device=device, dtype=torch.bool)
+
+		if self.infonce_mode == "sample":
+			return self._compute_loss_sample(preds, targets, valid_mask, patch_tokens)
 
 		k_all = normalize(targets.detach().float(), p=2, dim=-1, eps=1e-6).reshape(B * C, D)
 		col_valid = valid_mask.reshape(B * C)
@@ -235,6 +241,80 @@ class LatentPredictor(Module):
 							k_pos = k_all.index_select(0, pos_idx)
 							cos_m1_t = ((q * k_pos).sum(dim=-1) * p_mask).sum() / denom
 						acc_mlast_t = acc_m
+			w_m = self.decay ** m
+			weighted_sum = weighted_sum + w_m * loss_m
+			weight_tot += w_m
+
+		if weight_tot == 0.0:
+			return preds.new_zeros((), dtype=torch.float32)
+
+		raw_loss = weighted_sum / weight_tot
+		if track_stats:
+			with torch.no_grad():
+				gate_rms = (
+					float(self.gated.gate.detach().float().pow(2).mean().sqrt())
+					if self.gated is not None
+					else 0.0
+				)
+				self._last_stats = dict(
+					lp_loss=float(raw_loss),
+					acc_m1=float(acc_m1_t) if acc_m1_t is not None else 0.0,
+					acc_mlast=float(acc_mlast_t) if acc_mlast_t is not None else 0.0,
+					cos_m1=float(cos_m1_t) if cos_m1_t is not None else 0.0,
+					gate_rms=gate_rms,
+					alpha_mean=self._last_alpha_mean if self.feedback else 0.0,
+				)
+		return self.loss_weight * raw_loss
+
+	def _compute_loss_sample(
+		self,
+		preds: Tensor,
+		targets: Tensor,
+		valid_mask: Tensor,
+		patch_tokens: Tensor | None = None,
+	) -> Tensor:
+		"""Per-sample InfoNCE ([B, C, C] via bmm): B× lower VRAM/FLOPs than full-batch [B*C, B*C]."""
+		B, C, M, D = preds.shape
+		device = preds.device
+		k_all = normalize(targets.detach().float(), p=2, dim=-1, eps=1e-6)  # [B, C, D]
+		tok_all = patch_tokens if (self.mask_false_neg and patch_tokens is not None) else None
+		col_idx = torch.arange(C, device=device).view(1, 1, C) if tok_all is not None else None
+		track_stats = self.collect_stats and (not compiler.is_compiling())
+
+		weighted_sum = preds.new_zeros((), dtype=torch.float32)
+		weight_tot = 0.0
+		acc_m1_t = None
+		cos_m1_t = None
+		acc_mlast_t = None
+
+		for m in range(M):
+			shift = m + 1
+			if C <= shift:
+				break
+			Q = C - shift
+			pair_valid = valid_mask[:, :Q] & valid_mask[:, shift:]
+			q = normalize(preds[:, :Q, m, :].float(), p=2, dim=-1, eps=1e-6)  # [B, Q, D]
+			logits = torch.bmm(q, k_all.transpose(1, 2)) / self.temp  # [B, Q, C]
+			logits = logits.masked_fill(~valid_mask.unsqueeze(1), -1e9)
+			pos_idx = torch.arange(shift, C, device=device)
+			if tok_all is not None:
+				pos_tok = tok_all[:, shift:]
+				same_tok = (tok_all.unsqueeze(1) == pos_tok.unsqueeze(2)) & (pos_tok.unsqueeze(2) > 0)
+				dup_neg = same_tok & (col_idx != pos_idx.view(1, Q, 1))
+				logits = logits.masked_fill(dup_neg, -1e9)
+			pos_flat = pos_idx.unsqueeze(0).expand(B, Q).reshape(-1)
+			logits_flat = logits.reshape(-1, C)
+			ce_q = cross_entropy(logits_flat, pos_flat, reduction="none")
+			p_mask = pair_valid.reshape(-1).float()
+			denom = p_mask.sum().clamp_min(1.0)
+			loss_m = (ce_q * p_mask).sum() / denom
+			if track_stats:
+				with torch.no_grad():
+					acc_m = ((logits_flat.argmax(dim=-1) == pos_flat).float() * p_mask).sum() / denom
+					if m == 0:
+						acc_m1_t = acc_m
+						cos_m1_t = ((q * k_all[:, shift:]).sum(dim=-1) * pair_valid.float()).sum() / denom
+					acc_mlast_t = acc_m
 			w_m = self.decay ** m
 			weighted_sum = weighted_sum + w_m * loss_m
 			weight_tot += w_m
