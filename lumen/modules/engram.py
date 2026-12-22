@@ -20,6 +20,19 @@ from .common import GatedResidual, RMSNorm
 # Patch pseudo-token hash constants (deterministic, collision-safe 31-bit).
 _PATCH_HASH_BASE = 1000003
 _PATCH_HASH_MOD = 2147483647  # 2^31 - 1 (Mersenne prime)
+_PATCH_WEIGHT_CACHE: dict[tuple[int, str], Tensor] = {}
+
+
+def _patch_hash_weights(Lmax: int, device) -> Tensor:
+	key = (Lmax, str(device))
+	w = _PATCH_WEIGHT_CACHE.get(key)
+	if w is None:
+		vals = [pow(_PATCH_HASH_BASE, Lmax - 1 - j, _PATCH_HASH_MOD) for j in range(Lmax)]
+		w = torch.tensor(vals, device=device, dtype=torch.long)
+		if len(_PATCH_WEIGHT_CACHE) >= 16:
+			_PATCH_WEIGHT_CACHE.clear()
+		_PATCH_WEIGHT_CACHE[key] = w
+	return w
 
 
 def _is_prime(n: int) -> bool:
@@ -77,12 +90,11 @@ def compute_patch_tokens(
 	b_off = (torch.arange(B, device=device) * C).unsqueeze(1)
 	flat = (pids + b_off).reshape(-1)
 	h = torch.zeros(B * C, device=device, dtype=torch.long)
-	contrib_base = xb + 1  # 1..256 so byte 0 stays non-zero
-	for j in range(Lmax):
-		w = pow(_PATCH_HASH_BASE, Lmax - 1 - j, _PATCH_HASH_MOD)
-		mask = dist == j
-		contrib = torch.where(mask, contrib_base * w, torch.zeros_like(contrib_base))
-		h.scatter_add_(0, flat, contrib.reshape(-1))
+	weights = _patch_hash_weights(Lmax, device)
+	in_range = dist < Lmax
+	w = weights[dist.clamp(max=Lmax - 1)]
+	contrib = torch.where(in_range, (xb + 1) * w, torch.zeros_like(xb))
+	h.scatter_add_(0, flat, contrib.reshape(-1))
 	counts = torch.zeros(B * C, device=device, dtype=torch.long)
 	counts.scatter_add_(0, flat, torch.ones_like(flat))
 	h = h.reshape(B, C) % _PATCH_HASH_MOD
@@ -183,6 +195,7 @@ class EngramMemory(Module):
 		self.register_buffer("slot_counts", torch.zeros(total_rows), persistent=False)
 		self.register_buffer("_gate_sum", torch.zeros(()), persistent=False)
 		self.register_buffer("_gate_count", torch.zeros(()), persistent=False)
+		self.collect_stats: bool = True
 
 	def reset_embedding_(self) -> None:
 		init.normal_(self.embedding.weight, std=0.02)
@@ -220,7 +233,7 @@ class EngramMemory(Module):
 			emb = self._embedding_lookup(flat)
 		else:
 			emb = self.embedding(flat)
-		if not compiler.is_compiling():
+		if self.collect_stats and not compiler.is_compiling():
 			with torch.no_grad():
 				self.slot_counts.index_add_(0, flat, torch.ones_like(flat, dtype=self.slot_counts.dtype))
 		return emb.reshape(B, L, self.n_heads_total * self.head_dim)
@@ -237,7 +250,7 @@ class EngramMemory(Module):
 		gate_logits = gate_logits.abs().clamp_min(1e-6).sqrt() * gate_logits.sign()
 		gate = torch.sigmoid(gate_logits)
 		gated = gate.to(value.dtype) * value
-		if not compiler.is_compiling():
+		if self.collect_stats and not compiler.is_compiling():
 			with torch.no_grad():
 				self._gate_sum.add_(gate.detach().float().sum())
 				self._gate_count.add_(gate.numel())

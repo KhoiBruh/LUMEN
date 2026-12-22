@@ -435,6 +435,7 @@ class FastWeightCrossRead(Module):
 		init.constant_(self.strength_proj.bias, -1.0)
 		self.gated = GatedResidual(dim, initial=gate_init)
 		self._last_stats: dict[str, float] = {}
+		self.collect_stats: bool = True
 
 	def _compute_log_alpha(self, alpha_logits: Tensor) -> Tensor:
 		"""alpha_logits [B, C, H] (FP32, softcapped in [-8, 8]) -> log(alpha_t) [B, C, H] (FP32)."""
@@ -504,7 +505,7 @@ class FastWeightCrossRead(Module):
 			u_effs.append(u_eff)
 			state = state * exp_g_last[:, j] + torch.matmul(k_end[:, j].transpose(-1, -2), u_eff)
 
-		if not torch.compiler.is_compiling():
+		if self.collect_stats and not torch.compiler.is_compiling():
 			with torch.no_grad():
 				alpha_vals = torch.exp(log_alpha_raw[:, :C])
 				stats = dict(

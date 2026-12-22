@@ -5,8 +5,46 @@ import torch
 from torch import compiler, cuda, random, Tensor
 from torch.nn import init, Embedding, Module, Linear
 from torch.nn.functional import normalize, rms_norm, cross_entropy
+from torch.utils.checkpoint import checkpoint
 
 from .common import GatedResidual, RMSNorm, SwiGLU
+
+_INFONCE_CHUNK_Q = 1024
+_INFONCE_CHUNK_THRESHOLD = 4_194_304
+
+
+def _infonce_masked_logits(
+	q_c: Tensor,
+	k_all: Tensor,
+	col_valid: Tensor,
+	pos_idx_c: Tensor,
+	temp: float,
+	tok_all: Tensor | None,
+	col_arange: Tensor | None,
+) -> Tensor:
+	logits_c = torch.matmul(q_c, k_all.T) / temp
+	logits_c = logits_c.masked_fill(~col_valid.unsqueeze(0), -1e9)
+	if tok_all is not None:
+		pos_tok_c = tok_all.index_select(0, pos_idx_c)
+		same_tok = (tok_all.unsqueeze(0) == pos_tok_c.unsqueeze(1)) & (pos_tok_c.unsqueeze(1) > 0)
+		dup_neg = same_tok & (col_arange != pos_idx_c.unsqueeze(1))
+		logits_c = logits_c.masked_fill(dup_neg, -1e9)
+	return logits_c
+
+
+def _infonce_chunk_ce_sum(
+	q_c: Tensor,
+	k_all: Tensor,
+	col_valid: Tensor,
+	pos_idx_c: Tensor,
+	p_mask_c: Tensor,
+	temp: float,
+	tok_all: Tensor | None,
+	col_arange: Tensor | None,
+) -> Tensor:
+	logits_c = _infonce_masked_logits(q_c, k_all, col_valid, pos_idx_c, temp, tok_all, col_arange)
+	ce_c = cross_entropy(logits_c, pos_idx_c, reduction="none")
+	return (ce_c * p_mask_c).sum()
 
 
 class LatentPredictor(Module):
@@ -70,6 +108,7 @@ class LatentPredictor(Module):
 
 		self._last_stats: dict[str, float] = {}
 		self._last_alpha_mean: float = 0.0
+		self.collect_stats: bool = True
 
 	def rollout(self, h: Tensor) -> Tensor:
 		"""Roll forward M predicted future concepts pointwise: [B, L, D] -> [B, L, M, D]."""
@@ -93,7 +132,7 @@ class LatentPredictor(Module):
 		gate_in = torch.cat([rms_norm(h, (D,), eps=1e-6), f_norm], dim=-1)
 		alpha_logits = 4.0 * torch.tanh(self.ctx_gate(gate_in).float() / 4.0)
 		alpha = torch.sigmoid(alpha_logits)  # [B, L, H]
-		if not compiler.is_compiling():
+		if self.collect_stats and not compiler.is_compiling():
 			with torch.no_grad():
 				self._last_alpha_mean = float(alpha.mean())
 		f_mod = (
@@ -119,7 +158,7 @@ class LatentPredictor(Module):
 		b_off = (torch.arange(B, device=device) * C).unsqueeze(1)
 		tok_all = patch_tokens.reshape(B * C) if (self.mask_false_neg and patch_tokens is not None) else None
 		col_arange = torch.arange(B * C, device=device).unsqueeze(0) if tok_all is not None else None
-		track_stats = not compiler.is_compiling()
+		track_stats = self.collect_stats and (not compiler.is_compiling())
 
 		weighted_sum = preds.new_zeros((), dtype=torch.float32)
 		weight_tot = 0.0
@@ -133,31 +172,72 @@ class LatentPredictor(Module):
 				break
 			pair_valid = valid_mask[:, : C - shift] & valid_mask[:, shift:]
 			q = normalize(preds[:, : C - shift, m, :].float(), p=2, dim=-1, eps=1e-6).reshape(-1, D)
-			logits = torch.matmul(q, k_all.T) / self.temp
-			logits = logits.masked_fill(~col_valid.unsqueeze(0), -1e9)
 			i_idx = torch.arange(C - shift, device=device).unsqueeze(0) + shift
 			pos_idx = (b_off + i_idx).reshape(-1)
-			if tok_all is not None:
-				pos_tok = tok_all.index_select(0, pos_idx)
-				same_tok = (tok_all.unsqueeze(0) == pos_tok.unsqueeze(1)) & (pos_tok.unsqueeze(1) > 0)
-				dup_neg = same_tok & (col_arange != pos_idx.unsqueeze(1))
-				logits = logits.masked_fill(dup_neg, -1e9)
-			ce_q = cross_entropy(logits, pos_idx, reduction="none")
 			p_mask = pair_valid.reshape(-1).float()
 			denom = p_mask.sum().clamp_min(1.0)
-			loss_m = (ce_q * p_mask).sum() / denom
+			n_q = q.shape[0]
+			n_k = k_all.shape[0]
+			if n_q * n_k > _INFONCE_CHUNK_THRESHOLD and n_q > _INFONCE_CHUNK_Q:
+				ce_sum = preds.new_zeros((), dtype=torch.float32)
+				use_ckpt = torch.is_grad_enabled()
+				acc_num = preds.new_zeros((), dtype=torch.float32) if track_stats else None
+				cos_num = preds.new_zeros((), dtype=torch.float32) if (track_stats and m == 0) else None
+				for s in range(0, n_q, _INFONCE_CHUNK_Q):
+					e = min(s + _INFONCE_CHUNK_Q, n_q)
+					q_c = q[s:e]
+					pos_c = pos_idx[s:e]
+					pm_c = p_mask[s:e]
+					if use_ckpt:
+						ce_sum = ce_sum + checkpoint(
+							_infonce_chunk_ce_sum, q_c, k_all, col_valid, pos_c, pm_c,
+							self.temp, tok_all, col_arange, use_reentrant=False,
+						)
+						if track_stats:
+							with torch.no_grad():
+								logits_c = _infonce_masked_logits(
+									q_c, k_all, col_valid, pos_c, self.temp, tok_all, col_arange
+								)
+								acc_num = acc_num + ((logits_c.argmax(dim=-1) == pos_c).float() * pm_c).sum()
+								if m == 0:
+									k_pos_c = k_all.index_select(0, pos_c)
+									cos_num = cos_num + ((q_c * k_pos_c).sum(dim=-1) * pm_c).sum()
+					else:
+						logits_c = _infonce_masked_logits(
+							q_c, k_all, col_valid, pos_c, self.temp, tok_all, col_arange
+						)
+						ce_c = cross_entropy(logits_c, pos_c, reduction="none")
+						ce_sum = ce_sum + (ce_c * pm_c).sum()
+						if track_stats:
+							with torch.no_grad():
+								acc_num = acc_num + ((logits_c.argmax(dim=-1) == pos_c).float() * pm_c).sum()
+								if m == 0:
+									k_pos_c = k_all.index_select(0, pos_c)
+									cos_num = cos_num + ((q_c * k_pos_c).sum(dim=-1) * pm_c).sum()
+				loss_m = ce_sum / denom
+				if track_stats:
+					acc_m = acc_num / denom
+					if m == 0:
+						acc_m1_t = acc_m
+						cos_m1_t = cos_num / denom
+					acc_mlast_t = acc_m
+			else:
+				logits = _infonce_masked_logits(
+					q, k_all, col_valid, pos_idx, self.temp, tok_all, col_arange
+				)
+				ce_q = cross_entropy(logits, pos_idx, reduction="none")
+				loss_m = (ce_q * p_mask).sum() / denom
+				if track_stats:
+					with torch.no_grad():
+						acc_m = ((logits.argmax(dim=-1) == pos_idx).float() * p_mask).sum() / denom
+						if m == 0:
+							acc_m1_t = acc_m
+							k_pos = k_all.index_select(0, pos_idx)
+							cos_m1_t = ((q * k_pos).sum(dim=-1) * p_mask).sum() / denom
+						acc_mlast_t = acc_m
 			w_m = self.decay ** m
 			weighted_sum = weighted_sum + w_m * loss_m
 			weight_tot += w_m
-
-			if track_stats:
-				with torch.no_grad():
-					acc_m = ((logits.argmax(dim=-1) == pos_idx).float() * p_mask).sum() / denom
-					if m == 0:
-						acc_m1_t = acc_m
-						k_pos = k_all.index_select(0, pos_idx)
-						cos_m1_t = ((q * k_pos).sum(dim=-1) * p_mask).sum() / denom
-					acc_mlast_t = acc_m
 
 		if weight_tot == 0.0:
 			return preds.new_zeros((), dtype=torch.float32)

@@ -38,6 +38,7 @@ class StaticMemory(Module):
 		init.normal_(self.pkm_values.weight, std=0.02)
 		self.gated = GatedResidual(d, initial=cfg.memory_gate_init)
 		self.register_buffer("slot_counts", torch.zeros(h * self.n_slots))
+		self.collect_stats: bool = True
 
 	@compiler.disable
 	def _sparse_bag_lookup(self, global_slot: Tensor, w_flat: Tensor) -> Tensor:
@@ -67,7 +68,7 @@ class StaticMemory(Module):
 			bag_out = self.pkm_values(global_slot, per_sample_weights=w_flat)
 		out = bag_out.view(B, C, D).to(z.dtype)
 
-		if not compiler.is_compiling():
+		if self.collect_stats and not compiler.is_compiling():
 			with torch.no_grad():
 				flat = global_slot.reshape(-1)
 				self.slot_counts.index_add_(0, flat, torch.ones_like(flat, dtype=self.slot_counts.dtype))
@@ -136,8 +137,9 @@ class ContextMemory(Module):
 		init.constant_(self.strength_proj.bias, -1.0)  # sigmoid(-1) ~ 0.27 write strength
 		self.gated = GatedResidual(d, initial=cfg.memory_gate_init)
 
-		# Lightweight health stats (updated outside torch.compile).
+		# Lightweight health stats (updated outside torch.compile when collect_stats=True).
 		self._last_stats: dict[str, float] = {}
+		self.collect_stats: bool = True
 
 	def init_state(self, batch_size: int, device, dtype=torch.float32) -> Tensor:
 		return torch.zeros(batch_size, self.h, self.dh, self.dh, device=device, dtype=dtype)
@@ -176,7 +178,7 @@ class ContextMemory(Module):
 		u_eff = torch.linalg.solve_triangular(M, rhs, upper=False, unitriangular=True)
 		s_new = s0 + torch.matmul(k.transpose(-1, -2), u_eff)
 
-		if not compiler.is_compiling():
+		if self.collect_stats and not compiler.is_compiling():
 			with torch.no_grad():
 				self._last_stats = dict(
 					state_norm=float(s_new.norm(dim=(-2, -1)).mean()),
@@ -277,7 +279,7 @@ class ContextMemory(Module):
 			outs.append(y_inter + y_intra)
 			state = state * exp_g_last[:, j] + torch.matmul(k_end[:, j].transpose(-1, -2), u_eff)
 
-		if not compiler.is_compiling():
+		if self.collect_stats and not compiler.is_compiling():
 			with torch.no_grad():
 				self._last_stats = dict(
 					state_norm=float(state.norm(dim=(-2, -1)).mean()),
@@ -342,7 +344,7 @@ class ContextMemory(Module):
 				u_eff = u_wy[:, j] - torch.matmul(w_wy[:, j], s0)
 				state = s0 + torch.matmul(k[:, j].transpose(-1, -2), u_eff)
 
-		if not compiler.is_compiling():
+		if self.collect_stats and not compiler.is_compiling():
 			with torch.no_grad():
 				self._last_stats = dict(
 					state_norm=float(state.norm(dim=(-2, -1)).mean()),

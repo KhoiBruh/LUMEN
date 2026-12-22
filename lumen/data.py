@@ -12,6 +12,13 @@ from .chat_format import encode_conversation
 
 DOC_SEP = b"\x00"
 
+
+def _to_device(arr: np.ndarray, device, dtype: torch.dtype) -> torch.Tensor:
+	t = torch.from_numpy(arr)
+	if torch.device(device).type == "cuda":
+		t = t.pin_memory()
+	return t.to(device, non_blocking=True).to(dtype)
+
 DATASETS = {
 	"tinystories": dict(path="roneneldan/TinyStories", name=None, field="text"),
 	"fineweb-edu": dict(path="HuggingFaceFW/fineweb-edu", name="sample-10BT", field="text"),
@@ -229,7 +236,7 @@ class ByteSampler:
 		L = self.seq_len + 1
 		idx = self.rng.integers(0, len(self.data) - L, size=self.batch_size)
 		arr = np.stack([self.data[i : i + L] for i in idx])
-		t = torch.from_numpy(arr).to(device, non_blocking=True).long()
+		t = _to_device(arr, device, torch.long)
 		return t[:, :-1], t[:, 1:]
 
 
@@ -247,7 +254,7 @@ class MixedByteSampler:
 	def batch(self, device) -> tuple[torch.Tensor, torch.Tensor]:
 		choices = self.rng.choice(len(self.samplers), size=self.batch_size, p=self.probs)
 		arr = np.stack([self.samplers[c].sample_one() for c in choices])
-		t = torch.from_numpy(arr).to(device, non_blocking=True).long()
+		t = _to_device(arr, device, torch.long)
 		return t[:, :-1], t[:, 1:]
 
 
@@ -284,8 +291,8 @@ class SFTByteSampler:
 			ms.append(m_arr)
 		arr = np.stack(xs)
 		m_arr = np.stack(ms)
-		t = torch.from_numpy(arr).to(device, non_blocking=True).long()
-		m = torch.from_numpy(m_arr).to(device, non_blocking=True).bool()
+		t = _to_device(arr, device, torch.long)
+		m = _to_device(m_arr, device, torch.bool)
 		return t[:, :-1], t[:, 1:], m[:, 1:]
 
 
@@ -309,8 +316,8 @@ class MixedSFTByteSampler:
 			ms.append(m_arr)
 		arr = np.stack(xs)
 		m_arr = np.stack(ms)
-		t = torch.from_numpy(arr).to(device, non_blocking=True).long()
-		m = torch.from_numpy(m_arr).to(device, non_blocking=True).bool()
+		t = _to_device(arr, device, torch.long)
+		m = _to_device(m_arr, device, torch.bool)
 		return t[:, :-1], t[:, 1:], m[:, 1:]
 
 

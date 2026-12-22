@@ -25,6 +25,7 @@ class HaltingRouter(Module):
 		self.target_depth = cfg.router_target_depth if cfg.router_target_depth > 0 else 0.75 * cfg.n_loops
 		self.threshold = cfg.router_threshold
 		self._last_stats: dict[str, float] = {}
+		self.collect_stats: bool = True
 
 	def forward(self, z: Tensor) -> Tensor:
 		logits = self.proj(self.norm(z)).squeeze(-1).float()  # [B, C]
@@ -44,7 +45,7 @@ class HaltingRouter(Module):
 		balance = self.balance_weight * (mean_depth - self.target_depth).pow(2)
 		aux = ponder + balance
 
-		if not compiler.is_compiling():
+		if self.collect_stats and not compiler.is_compiling():
 			with torch.no_grad():
 				if valid_mask is not None and bool(valid_mask.any()):
 					d_valid = depth[valid_mask]
@@ -87,7 +88,7 @@ class HaltingRouter(Module):
 			mean_depth = depth.mean()
 
 		aux = self.kl_weight * mean_kl + self.ponder_weight * mean_depth
-		if not compiler.is_compiling():
+		if self.collect_stats and not compiler.is_compiling():
 			with torch.no_grad():
 				if valid_mask is not None and bool(valid_mask.any()):
 					d_valid = depth[valid_mask]

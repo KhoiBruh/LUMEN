@@ -45,6 +45,12 @@ def _unpack_batch(batch):
 	return batch[0], batch[1], None
 
 
+def _set_collect_stats(model: torch.nn.Module, on: bool) -> None:
+	for mod in model.modules():
+		if hasattr(mod, "collect_stats"):
+			mod.collect_stats = on
+
+
 def resolve_freeze_policy(train_mode: str, policy: str, has_pkm: bool) -> str:
 	if policy != "auto":
 		return policy
@@ -345,6 +351,7 @@ def main():
 		)
 	)
 	bytes_per_step = tc.batch_size * tc.grad_accum * tc.seq_len
+	_set_collect_stats(model, False)
 	t0 = time.time()
 
 	for step in range(start_step, tc.steps + 1):
@@ -384,10 +391,12 @@ def main():
 				xv, _, _ = _unpack_batch(val_s.batch(device))
 				was_training = model.training
 				model.eval()
+				_set_collect_stats(model, True)
 				try:
 					with torch.no_grad(), amp_ctx():
 						model(xv, return_aux=(lp is not None and lp.loss_weight > 0.0))
 				finally:
+					_set_collect_stats(model, False)
 					model.train(was_training)
 			if has_pt_stats:
 				ps = pt.health_stats()
