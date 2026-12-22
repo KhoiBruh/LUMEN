@@ -249,7 +249,8 @@ class ContextMemory(Module):
 		beta = beta_raw.view(B, M, Lc, self.h).permute(0, 1, 3, 2)
 
 		g = log_alpha.cumsum(dim=-1)  # [B, M, H, Lc] <= 0
-		g_prev = torch.cat([torch.zeros_like(g[..., :1]), g[..., :-1]], dim=-1)
+		exp_g = torch.exp(g)
+		exp_g_prev = padding(exp_g[..., :-1], (1, 0), value=1.0).unsqueeze(-1)  # [B, M, H, Lc, 1]
 
 		idx = torch.arange(Lc, device=z.device)
 		strict_lower = (idx[:, None] > idx[None, :]).to(torch.float32)  # m < i
@@ -259,16 +260,15 @@ class ContextMemory(Module):
 		decay_wy = torch.exp((g.unsqueeze(-1) - g.unsqueeze(-2)).clamp(max=0.0)) * strict_lower
 		kk = torch.matmul(k, k.transpose(-1, -2))
 		M_tri = eye + (beta.unsqueeze(-1) * decay_wy) * kk
-		rhs = torch.cat((beta.unsqueeze(-1) * v, (beta * torch.exp(g)).unsqueeze(-1) * k), dim=-1)
+		rhs = torch.cat((beta.unsqueeze(-1) * v, (beta * exp_g).unsqueeze(-1) * k), dim=-1)
 		wy = torch.linalg.solve_triangular(M_tri, rhs, upper=False, unitriangular=True)
 		u_wy, w_wy = wy.chunk(2, dim=-1)
 
-		# Precompute intra-chunk exclusive read kernel (m < i) and chunk-end write factors.
-		decay_read = torch.exp((g_prev.unsqueeze(-1) - g.unsqueeze(-2)).clamp(max=0.0)) * strict_lower
+		# Exact identity: decay_read[i, m] = exp(g[i-1]-g[m]) for m<i == row i-1 of (decay_wy + I).
+		decay_read = padding((decay_wy + eye)[..., :-1, :], (0, 0, 1, 0))
 		qk_decay = torch.matmul(q, k.transpose(-1, -2)) * decay_read  # [B, M, H, Lc, Lc]
 		g_last = g[..., -1:]
-		exp_g_prev = torch.exp(g_prev).unsqueeze(-1)  # [B, M, H, Lc, 1]
-		exp_g_last = torch.exp(g_last).unsqueeze(-1)  # [B, M, H, 1, 1]
+		exp_g_last = exp_g[..., -1:].unsqueeze(-1)  # [B, M, H, 1, 1]
 		k_end = k * torch.exp((g_last - g).clamp(max=0.0)).unsqueeze(-1)  # [B, M, H, Lc, dh]
 
 		outs = []
