@@ -524,21 +524,20 @@ class FastWeightCrossRead(Module):
 		return torch.stack(s_prevs, dim=1), k, torch.stack(u_effs, dim=1), g, state, Lc
 
 	@torch.compiler.disable
-	def _read_from_chunks(
-		self, q: Tensor, s_prev: Tensor, k_chunks: Tensor,
-		u_eff: Tensor, g: Tensor, avail: Tensor, Lc: int,
+	def _read_from_chunks_sliced(
+		self, q_c: Tensor, sp_c: Tensor, kc_c: Tensor,
+		ue_c: Tensor, g: Tensor, avail: Tensor, Lc: int,
 		compute_dtype: torch.dtype
 	) -> Tensor:
-		"""Evaluate inclusive read y_t = q_t @ S_{avail[t]} over all T bytes using Tensor Core matmuls + 1 sync."""
-		B, H, T, Dh = q.shape
-		M = s_prev.shape[1]
+		"""Sliced chunk read for large M: computes active byte bounds in 1 sync to skip empty regions."""
+		B, H, T, _ = q_c.shape
+		M = sp_c.shape[1]
 		chunk_id = avail // Lc
 		local_i = avail % Lc
-		m_idx = torch.arange(Lc, device=q.device)
+		m_idx = torch.arange(Lc, device=q_c.device)
 
-		# Compute all M chunk byte bounds in ONE batched GPU reduction + single .tolist() sync.
-		t_idx = torch.arange(T, device=q.device)
-		j_idx = torch.arange(M, device=q.device)
+		t_idx = torch.arange(T, device=q_c.device)
+		j_idx = torch.arange(M, device=q_c.device)
 		if avail.ndim == 1:
 			has_j = (chunk_id[:, None] == j_idx[None, :])  # [T, M]
 		else:
@@ -548,12 +547,7 @@ class FastWeightCrossRead(Module):
 		t1s = torch.where(has_j, t_idx[:, None], -1).amax(dim=0) + 1
 		bounds = torch.stack([any_j.long(), t0s, t1s], dim=-1).tolist()
 
-		q_c = q.to(compute_dtype)
-		sp_c = s_prev.to(compute_dtype)
-		kc_c = k_chunks.to(compute_dtype)
-		ue_c = u_eff.to(compute_dtype)
 		y_out = torch.zeros_like(q_c)
-
 		for j, (ok, t0, t1) in enumerate(bounds):
 			if not ok:
 				continue
@@ -579,6 +573,39 @@ class FastWeightCrossRead(Module):
 			y_out[:, :, t0:t1].add_(torch.where(m_sub, y_inter + y_intra, 0.0))
 
 		return y_out
+
+	def _read_from_chunks(
+		self, q: Tensor, s_prev: Tensor, k_chunks: Tensor,
+		u_eff: Tensor, g: Tensor, avail: Tensor, Lc: int,
+		compute_dtype: torch.dtype
+	) -> Tensor:
+		"""Evaluate inclusive read y_t = q_t @ S_{avail[t]} over all T bytes.
+
+		- M == 1: single compile-friendly pass (no sync, no loop, no chunk mask).
+		- M > 1: bounds-sliced path to skip empty byte regions and bound peak VRAM.
+		"""
+		B, H, T, _ = q.shape
+		M = s_prev.shape[1]
+		q_c = q.to(compute_dtype)
+		sp_c = s_prev.to(compute_dtype)
+		kc_c = k_chunks.to(compute_dtype)
+		ue_c = u_eff.to(compute_dtype)
+
+		if M > 1:
+			return self._read_from_chunks_sliced(q_c, sp_c, kc_c, ue_c, g, avail, Lc, compute_dtype)
+
+		m_idx = torch.arange(Lc, device=q.device)
+		g_0 = g[:, 0]  # [B, H, Lc]
+		if avail.ndim == 1:
+			g_loc = g_0[:, :, avail]
+			mask_inc = (m_idx[None, :] <= avail[:, None])[None, None, :, :]
+		else:
+			g_loc = torch.gather(g_0, 2, avail[:, None, :].expand(B, H, T))
+			mask_inc = (m_idx[None, None, :] <= avail[:, :, None]).unsqueeze(1)
+		y_inter = torch.exp(g_loc).unsqueeze(-1).to(compute_dtype) * torch.matmul(q_c, sp_c[:, 0])
+		decay_inc = (torch.exp((g_loc.unsqueeze(-1) - g_0.unsqueeze(-2)).clamp(max=0.0)) * mask_inc).to(compute_dtype)
+		scores = torch.matmul(q_c, kc_c[:, 0].transpose(-1, -2)) * decay_inc
+		return y_inter + torch.matmul(scores, ue_c[:, 0])
 
 	def forward(self, h: Tensor, ctx: Tensor, avail: Tensor) -> Tensor:
 		B, T, D = h.shape
