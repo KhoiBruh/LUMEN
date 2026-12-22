@@ -168,7 +168,7 @@ class EntropyPatcher(Module):
 		t_next = cache.byte_pos
 		h_next = cache.pending_H
 		trig_next = h_next > self.threshold
-		if 0.0 < self.delta < (h_next - cache.prev_H) and cache.prev_H is not None:
+		if cache.prev_H is not None and 0.0 < self.delta < (h_next - cache.prev_H):
 			trig_next = True
 		if trig_next:
 			is_start_next = True
@@ -210,7 +210,7 @@ class EntropyPatcher(Module):
 
 			h_t = cache.pending_H if s == 0 else h_list[s - 1]
 			trig = h_t > thr
-			if 0.0 < delta < (h_t - cache.prev_H) and cache.prev_H is not None:
+			if cache.prev_H is not None and 0.0 < delta < (h_t - cache.prev_H):
 				trig = True
 
 			if trig:

@@ -102,7 +102,7 @@ class Attention(Module):
 
 	def __init__(
 		self, dim: int, n_heads: int, ctx_dim: int | None = None,
-		rope: RotaryEmbedding | None = None, qk_norm: torch.bool = False
+		rope: RotaryEmbedding | None = None, qk_norm: bool = False
 	):
 		super().__init__()
 		assert dim % n_heads == 0
@@ -122,7 +122,7 @@ class Attention(Module):
 
 	def forward(
 		self, x, ctx=None, mask=None, is_causal=False, block_mask=None,
-		kv_cache=None, pos_offset: int = 0, return_kv: torch.bool = False,
+		kv_cache=None, pos_offset: int = 0, return_kv: bool = False,
 		kv_frozen: tuple[Tensor, Tensor] | None = None,
 		active_mask: Tensor | None = None
 	):
@@ -231,7 +231,7 @@ class Block(Module):
 		n_heads: int,
 		rope=None,
 		ffn_mult: float = 8 / 3,
-		qk_norm: torch.bool = False
+		qk_norm: bool = False
 	):
 		super().__init__()
 		self.norm1 = RMSNorm(dim)
@@ -242,7 +242,7 @@ class Block(Module):
 	def forward(
 		self, x, mask=None, is_causal=False, block_mask=None, film: Tensor | None = None,
 		kv_frozen: tuple[Tensor, Tensor] | None = None,
-		active_mask: Tensor | None = None, return_kv: torch.bool = False
+		active_mask: Tensor | None = None, return_kv: bool = False
 	):
 		attn_kw = dict(
 			mask=mask, is_causal=is_causal, block_mask=block_mask,
@@ -303,7 +303,7 @@ class MultiSlotLocalCross(Module):
 
 	def __init__(
 		self, dim: int, n_heads: int, ctx_dim: int, n_slots: int = 4,
-		qk_norm: torch.bool = True, gate_init: float = 0.5
+		qk_norm: bool = True, gate_init: float = 0.5
 	):
 		super().__init__()
 		assert dim % n_heads == 0
@@ -394,7 +394,7 @@ class FastWeightCrossRead(Module):
 
 	def __init__(
 		self, dim: int, n_heads: int, ctx_dim: int,
-		chunk_size: int = 64, gate_init: float = 0.1, multiscale: torch.bool = False
+		chunk_size: int = 64, gate_init: float = 0.1, multiscale: bool = False
 	):
 		super().__init__()
 		assert dim % n_heads == 0

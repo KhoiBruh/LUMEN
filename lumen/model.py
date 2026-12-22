@@ -251,7 +251,11 @@ class LumenModel(Module):
 			h0 = h0.detach()
 		else:
 			h_bytes, h0 = self.encoder(x, self.patcher, patch_ids=patch_ids)
-		want_mtp = mtp_targets is not None and self.decoder.mtp is not None
+		want_mtp = (
+			mtp_targets is not None
+			and self.decoder.mtp is not None
+			and getattr(self.cfg, "mtp_loss_weight", 0.0) > 0.0
+		)
 		want_ouro_aux = (
 			self.training
 			and mtp_targets is not None
@@ -259,6 +263,8 @@ class LumenModel(Module):
 			and getattr(self.cfg, "ouro_aux_weight", 0.0) > 0.0
 			and self.core.router is not None
 			and not self.core.bypass_router
+			and not self.kfill_no_grad_encoder
+			and self.core.kfill_no_grad_before < self.core.active_loops
 		)
 		if return_aux or want_mtp or want_ouro_aux:
 			lp = self.core.latent_predictor

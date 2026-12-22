@@ -316,6 +316,14 @@ def main():
 		log.writerow(["step", "bytes", "flops", "train_bpb", "val_bpb", "lr_mult", "sec"])
 
 	use_mtp = mc.model_type == "lumen" and mc.mtp_steps > 0 and mc.mtp_loss_weight > 0.0 and tc.train_mode != "knowledge_fill"
+	use_ouro_aux = (
+		mc.model_type == "lumen"
+		and mc.use_router
+		and not mc.bypass_router
+		and getattr(mc, "router_mode", "residual") == "ouro"
+		and getattr(mc, "ouro_aux_weight", 0.0) > 0.0
+		and tc.train_mode != "knowledge_fill"
+	)
 	use_lp = (
 		mc.model_type == "lumen"
 		and mc.use_latent_predictor
@@ -374,8 +382,13 @@ def main():
 			has_pt_stats = pt is not None and hasattr(pt, "health_stats")
 			if sm is not None or cm is not None or rt is not None or has_pt_stats or lp is not None:
 				xv, _, _ = _unpack_batch(val_s.batch(device))
-				with torch.no_grad():
-					model(xv, return_aux=(lp is not None and lp.loss_weight > 0.0))
+				was_training = model.training
+				model.eval()
+				try:
+					with torch.no_grad(), amp_ctx():
+						model(xv, return_aux=(lp is not None and lp.loss_weight > 0.0))
+				finally:
+					model.train(was_training)
 			if has_pt_stats:
 				ps = pt.health_stats()
 				if ps:
@@ -463,7 +476,7 @@ def main():
 			x, y, mask = _unpack_batch(train_s.batch(device))
 			with amp_ctx():
 				if need_aux:
-					if use_mtp:
+					if use_mtp or use_ouro_aux:
 						logits, aux = fwd(x, return_aux=True, mtp_targets=y, mtp_loss_mask=mask)
 					else:
 						logits, aux = fwd(x, return_aux=True)

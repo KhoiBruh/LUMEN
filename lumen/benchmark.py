@@ -117,13 +117,14 @@ def eval_bpb_suite(model, data_dir: Path, device: str, amp_ctx, quick: bool = Fa
 			continue
 		arr = _load_val_windows(path, 2048, n_2k, seed=12345)
 		pos_sum = torch.zeros(2048, dtype=torch.float64)
-		for i in range(0, len(arr), bs):
-			batch = torch.from_numpy(arr[i : i + bs]).to(device).long()
-			x, y = batch[:, :-1], batch[:, 1:]
-			with amp_ctx():
-				logits = model(x).float()
-			ce = F.cross_entropy(logits.reshape(-1, 256), y.reshape(-1), reduction="none").view_as(y)
-			pos_sum += ce.sum(dim=0).double().cpu()
+		with unlock_concepts_for_eval(model):
+			for i in range(0, len(arr), bs):
+				batch = torch.from_numpy(arr[i : i + bs]).to(device).long()
+				x, y = batch[:, :-1], batch[:, 1:]
+				with amp_ctx():
+					logits = model(x).float()
+				ce = F.cross_entropy(logits.reshape(-1, 256), y.reshape(-1), reduction="none").view_as(y)
+				pos_sum += ce.sum(dim=0).double().cpu()
 
 		pos_bpb = (pos_sum / len(arr)) / math.log(2.0)
 		entry = {"bpb": float(pos_bpb.mean().item())}
@@ -402,10 +403,11 @@ def eval_probes_suite(model, data_dir: Path, device: str, amp_ctx, quick: bool =
 		fw_val = data_dir / "fineweb-edu" / "val.bin"
 		if rt is not None and fw_val.exists():
 			arr = _load_val_windows(fw_val, 2048, 8 if quick else 24, seed=999)
+			n_act = getattr(model.core, "active_loops", model.cfg.n_loops)
 			all_depths = []
 			all_patch_ce = []
 			all_patch_len = []
-			loop_means = [[] for _ in range(model.cfg.n_loops)]
+			loop_means = [[] for _ in range(n_act)]
 
 			captured: list[Tensor] = []
 
@@ -424,7 +426,7 @@ def eval_probes_suite(model, data_dir: Path, device: str, amp_ctx, quick: bool =
 					ce = F.cross_entropy(logits.reshape(-1, 256), y.reshape(-1), reduction="none").view_as(y).cpu()
 
 					is_mono = True
-					expected = model.cfg.n_loops - 1
+					expected = n_act - 1
 					if len(captured) == expected:
 						if is_mono:
 							surv = torch.ones_like(captured[0])
@@ -436,7 +438,7 @@ def eval_probes_suite(model, data_dir: Path, device: str, amp_ctx, quick: bool =
 						else:
 							p_stack = torch.stack(captured, dim=0)  # [R, B, C]
 						depth = p_stack.sum(dim=0)  # [B, C]
-						for r in range(model.cfg.n_loops):
+						for r in range(n_act):
 							loop_means[r].append(float(p_stack[r].mean().item()))
 
 						pids_cpu = pids.cpu()
@@ -454,20 +456,21 @@ def eval_probes_suite(model, data_dir: Path, device: str, amp_ctx, quick: bool =
 			finally:
 				h.remove()
 
-			d_arr = np.array(all_depths)
-			ce_arr = np.array(all_patch_ce)
-			len_arr = np.array(all_patch_len)
-			corr_ce = float(np.corrcoef(d_arr, ce_arr)[0, 1]) if d_arr.std() > 1e-8 and ce_arr.std() > 1e-8 else 0.0
-			corr_len = float(np.corrcoef(d_arr, len_arr)[0, 1]) if d_arr.std() > 1e-8 and len_arr.std() > 1e-8 else 0.0
-			out["mor_router"] = {
-				"mean_depth": float(d_arr.mean()),
-				"std_depth": float(d_arr.std()),
-				"n_loops": model.cfg.n_loops,
-				"per_loop_p": [float(np.mean(lm)) for lm in loop_means],
-				"corr_depth_vs_ce": corr_ce,
-				"corr_depth_vs_patch_len": corr_len,
-				"avg_patch_len": float(len_arr.mean()),
-			}
+			if all_depths:
+				d_arr = np.array(all_depths)
+				ce_arr = np.array(all_patch_ce)
+				len_arr = np.array(all_patch_len)
+				corr_ce = float(np.corrcoef(d_arr, ce_arr)[0, 1]) if d_arr.std() > 1e-8 and ce_arr.std() > 1e-8 else 0.0
+				corr_len = float(np.corrcoef(d_arr, len_arr)[0, 1]) if d_arr.std() > 1e-8 and len_arr.std() > 1e-8 else 0.0
+				out["mor_router"] = {
+					"mean_depth": float(d_arr.mean()),
+					"std_depth": float(d_arr.std()),
+					"n_loops": n_act,
+					"per_loop_p": [float(np.mean(lm)) for lm in loop_means],
+					"corr_depth_vs_ce": corr_ce,
+					"corr_depth_vs_patch_len": corr_len,
+					"avg_patch_len": float(len_arr.mean()),
+				}
 
 	return out
 
@@ -691,9 +694,11 @@ def _render_markdown(all_res: list[dict]) -> str:
 		pk = r["probes"]["passkey"]
 		def _pk(k):
 			return f"{pk[k]['needle_bpb']:.3f} ({pk[k]['memory_gain_bpb']:+.3f})" if k in pk else "—"
+		def _pk_acc(k, field):
+			return f"{pk[k][field] * 100:.1f}%" if k in pk else "—"
 		lines.append(
 			f"| **{r['name']}** | {_pk('512')} | {_pk('1024')} | {_pk('2048')} | {_pk('4096')} "
-			f"| {pk['2048']['first_digit_acc'] * 100:.1f}% | {pk['2048']['exact_4digit_acc'] * 100:.1f}% |"
+			f"| {_pk_acc('2048', 'first_digit_acc')} | {_pk_acc('2048', 'exact_4digit_acc')} |"
 		)
 
 	mor_entries = [(r["name"], r["probes"]["mor_router"]) for r in all_res if "mor_router" in r["probes"]]

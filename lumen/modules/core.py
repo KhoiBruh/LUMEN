@@ -178,18 +178,19 @@ class LoopedCore(Module):
 
 		ps = [] if rt is not None else None
 		is_ouro = (rt is not None) and (self.router_mode == "ouro")
-		q_list = [] if is_ouro else None
-		h_states = [] if (is_ouro and self.training) else None
-		pkm_aux = None
+		no_grad_cut = self.kfill_no_grad_before if self.training else 0
 		hard_exit = (rt is not None) and (not self.training) and (rt.threshold > 0.0)
+		use_st_ouro = is_ouro and self.training and (not hard_exit) and (no_grad_cut == 0)
+		q_list = [] if is_ouro else None
+		h_states = [] if use_st_ouro else None
+		pkm_aux = None
 		is_act = is_ouro
 		active = torch.ones(h0.shape[:2], device=h0.device, dtype=torch.bool) if hard_exit else None
 		surv = torch.ones(h0.shape[:2], device=h0.device, dtype=torch.float32) if (rt is not None and (not hard_exit or is_act)) else None
 		valid_mask = (h0.detach().abs().sum(dim=-1) > 0) if rt is not None else None
-		h_acc = torch.zeros_like(h0, dtype=torch.float32) if (is_act and not hard_exit and not (is_ouro and self.training)) else None
+		h_acc = torch.zeros_like(h0, dtype=torch.float32) if (is_act and not hard_exit and not use_st_ouro) else None
 		h_out = torch.zeros_like(h0) if (is_act and hard_exit) else None
 		want_pkm_aux = return_aux and sm is not None and sm.balance_weight > 0.0
-		no_grad_cut = self.kfill_no_grad_before if self.training else 0
 		use_res_router = (rt is not None) and (not is_act)
 		kv_states = None
 

@@ -110,7 +110,6 @@ def _gen_logic(rng: random.Random) -> tuple[str, str, str]:
 	]
 	rng.shuffle(facts)
 	ask_top = rng.choice([True, False])
-	superlative = f"{attr_hi[:-2]}est" if attr_hi.endswith("er") else attr_hi
 	if attr_hi == "heavier":
 		superlative_hi, superlative_lo = "heaviest", "lightest"
 	else:
