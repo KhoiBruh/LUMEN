@@ -112,6 +112,9 @@ class LoopedCore(Module):
 		self.core_window = cfg.core_window
 		self.grad_ckpt = False
 		self.kfill_no_grad_before = 0
+		self._compiled_core_step = None
+		self._decode_arange_cap: torch.Tensor | None = None
+		self._decode_pos_buf: torch.Tensor | None = None
 
 	def _eff_lp_loop(self) -> int:
 		if self.latent_predictor is None or self.bypass_latent_predictor:
@@ -430,11 +433,124 @@ class LoopedCore(Module):
 			)
 		return z
 
+	def _core_step_k1(
+		self,
+		h0: torch.Tensor,
+		k_flat: list[torch.Tensor],
+		v_flat: list[torch.Tensor],
+		pos_t: torch.Tensor,
+		arange_cap: torch.Tensor,
+		ctx_state: torch.Tensor | None,
+	) -> tuple[torch.Tensor, torch.Tensor | None]:
+		"""Pure-tensor K=1 decode step for LoopedCore (compile-friendly, zero KVCache Python mutation)."""
+		import torch.nn.functional as F
+
+		B, _, D = h0.shape
+		cap = arange_cap.shape[0]
+		window = self.core_window
+		if window > 0:
+			mask = ((arange_cap <= pos_t) & (arange_cap > pos_t - window)).view(1, 1, 1, cap)
+		else:
+			mask = (arange_cap <= pos_t).view(1, 1, 1, cap)
+
+		h = h0
+		rt = None if self.bypass_router else self.router
+		cm = None if self.bypass_context_memory else self.context_memory
+		lp = None if self.bypass_latent_predictor else self.latent_predictor
+		eff_lp = self._eff_lp_loop()
+		is_act = (rt is not None) and (self.router_mode == "ouro")
+		surv = torch.ones((B, 1), device=h0.device, dtype=torch.float32) if rt is not None else None
+		h_acc = torch.zeros_like(h0, dtype=torch.float32) if is_act else None
+		n_layers = len(self.layers)
+		new_ctx_state = ctx_state
+
+		for r in range(self.active_loops):
+			is_first = r == 0
+			is_last = r == self.active_loops - 1
+			z = self.in_norm(h + self.beta * h0 + self.step_emb.weight[r])
+			if cm is not None and is_first:
+				q_c = F.normalize(cm.w_q(z).view(B, 1, cm.h, cm.dh).transpose(1, 2).float(), p=2, dim=-1, eps=1e-6)
+				hn = cm.write_norm(z)
+				k_c = F.normalize(cm.w_k(hn).view(B, 1, cm.h, cm.dh).transpose(1, 2).float(), p=2, dim=-1, eps=1e-6)
+				v_c = F.rms_norm(cm.w_v(hn).view(B, 1, cm.h, cm.dh).float(), (cm.dh,), eps=1e-6).transpose(1, 2)
+				alpha = torch.exp(F.logsigmoid(8.0 * torch.tanh(cm.decay_proj(hn).float() / 8.0))).transpose(1, 2).unsqueeze(-1)
+				beta = torch.sigmoid(4.0 * torch.tanh(cm.strength_proj(hn).float() / 4.0)).transpose(1, 2).unsqueeze(-1)
+				y_c = torch.matmul(q_c, ctx_state)
+				s0 = ctx_state * alpha
+				u_c = beta * (v_c - torch.matmul(k_c, s0))
+				new_ctx_state = s0 + torch.matmul(k_c.transpose(-1, -2), u_c)
+				z = cm.gated(z, cm.w_o(y_c.transpose(1, 2).reshape(B, 1, D).to(z.dtype)))
+
+			films = self.loop_film[r] if self.loop_film is not None else None
+			zb = z
+			for li, layer in enumerate(self.layers):
+				idx = r * n_layers + li
+				k_buf = k_flat[idx]
+				v_buf = v_flat[idx]
+				if films is not None:
+					s1, b1, g1, s2, b2, g2 = films[li].to(zb.dtype).unbind(0)
+					xn = layer.norm1(zb) * (1.0 + s1) + b1
+				else:
+					xn = layer.norm1(zb)
+				attn = layer.attn
+				q = attn._split(attn.q(xn))
+				k, v = attn.kv(xn).chunk(2, dim=-1)
+				k, v = attn._split(k), attn._split(v)
+				if attn.q_norm is not None:
+					q, k = attn.q_norm(q), attn.k_norm(k)
+				if attn.rope is not None:
+					cos = attn.rope.cos[pos_t].to(q.dtype).view(1, 1, 1, -1)
+					sin = attn.rope.sin[pos_t].to(q.dtype).view(1, 1, 1, -1)
+					q1, q2 = q[..., ::2], q[..., 1::2]
+					q = torch.stack((q1 * cos - q2 * sin, q1 * sin + q2 * cos), dim=-1).flatten(-2)
+					k1, k2 = k[..., ::2], k[..., 1::2]
+					k = torch.stack((k1 * cos - k2 * sin, k1 * sin + k2 * cos), dim=-1).flatten(-2)
+				k_buf.index_copy_(2, pos_t, k.to(k_buf.dtype))
+				v_buf.index_copy_(2, pos_t, v.to(v_buf.dtype))
+				y = F.scaled_dot_product_attention(q.to(k_buf.dtype), k_buf, v_buf, attn_mask=mask)
+				ao = attn.o(y.transpose(1, 2).reshape(B, 1, D))
+				if films is not None:
+					zb = zb + g1 * ao
+					zb = zb + g2 * layer.ffn(layer.norm2(zb) * (1.0 + s2) + b2)
+				else:
+					zb = zb + ao
+					zb = zb + layer.ffn(layer.norm2(zb))
+
+			delta = zb - z
+			if is_act:
+				h = h + delta
+				if r == eff_lp and lp.feedback:
+					h = lp.inject(h, lp.rollout(h))
+				if is_last:
+					h_acc = h_acc + surv.unsqueeze(-1) * h.float()
+				else:
+					next_surv = surv * rt(h)
+					h_acc = h_acc + (surv - next_surv).unsqueeze(-1) * h.float()
+					surv = next_surv
+			elif rt is not None:
+				w = surv if is_first else (surv * rt(z))
+				surv = w
+				h = h + w.unsqueeze(-1).to(h.dtype) * delta
+				if r == eff_lp and lp.feedback:
+					h = h + w.unsqueeze(-1).to(h.dtype) * (lp.inject(h, lp.rollout(h)) - h)
+			else:
+				h = h + delta
+				if r == eff_lp and lp.feedback:
+					h = lp.inject(h, lp.rollout(h))
+
+		if is_act:
+			h = h_acc.to(h0.dtype)
+		return self.out_norm(h), new_ctx_state
+
+	def compile_decode(self) -> None:
+		"""Opt-in torch.compile acceleration for K=1 soft-routed LoopedCore.forward_cached."""
+		self._compiled_core_step = torch.compile(self._core_step_k1)
+
 	def forward_cached(
 		self, h0: torch.Tensor, cache: CoreCache, tokens: torch.Tensor | None = None
 	) -> torch.Tensor:
 		"""Incremental reasoning core: h0 [B, K, d_core] -> concepts [B, K, d_core]."""
-		_, K, _ = h0.shape
+		B, K, _ = h0.shape
 		pos = cache.concept_pos
 		window = self.core_window
 		mask = None
@@ -449,6 +565,49 @@ class LoopedCore(Module):
 		lp = None if self.bypass_latent_predictor else self.latent_predictor
 		eff_lp = self._eff_lp_loop()
 		hard_exit = (rt is not None) and (not self.training) and (rt.threshold > 0.0)
+		if (
+			self._compiled_core_step is not None
+			and not self.training
+			and not hard_exit
+			and K == 1
+			and B == 1
+			and (cm is None or cm.intra_chunk)
+			and cache.kv[0][0].k is not None
+			and pos < cache.kv[0][0].capacity
+		):
+			cap = cache.kv[0][0].capacity
+			if (
+				self._decode_arange_cap is None
+				or self._decode_arange_cap.shape[0] != cap
+				or self._decode_arange_cap.device != h0.device
+			):
+				self._decode_arange_cap = torch.arange(cap, device=h0.device)
+			if self._decode_pos_buf is None or self._decode_pos_buf.device != h0.device:
+				self._decode_pos_buf = torch.empty(1, device=h0.device, dtype=torch.long)
+			self._decode_pos_buf.fill_(pos)
+			ctx_state = cache.ctx_state
+			if cm is not None and (ctx_state is None or ctx_state.shape[0] != B or ctx_state.device != h0.device):
+				ctx_state = cm.init_state(B, h0.device)
+			k_flat = [cache.kv[r][li].k for r in range(self.active_loops) for li in range(len(self.layers))]
+			v_flat = [cache.kv[r][li].v for r in range(self.active_loops) for li in range(len(self.layers))]
+			out, new_ctx_state = self._compiled_core_step(
+				h0, k_flat, v_flat, self._decode_pos_buf, self._decode_arange_cap, ctx_state
+			)
+			for r in range(self.active_loops):
+				for kv in cache.kv[r]:
+					kv.length = pos + 1
+			if cm is not None:
+				cache.ctx_state = new_ctx_state
+			self._last_cached_loops = self.active_loops
+			if sm is not None:
+				if getattr(sm, "requires_tokens", False):
+					out = sm.forward_cached(out, tokens, cache)
+				else:
+					out = sm(out)
+			if eff_lp == -1 and lp.feedback:
+				out = lp.inject(out, lp.rollout(out))
+			cache.concept_pos = pos + 1
+			return out
 		is_act = (rt is not None) and (self.router_mode == "ouro")
 		active = torch.ones(h0.shape[:2], device=h0.device, dtype=torch.bool) if hard_exit else None
 		surv = torch.ones(h0.shape[:2], device=h0.device, dtype=torch.float32) if (rt is not None and (not hard_exit or is_act)) else None

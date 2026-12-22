@@ -85,8 +85,8 @@ class KVCache:
 		if end > self.capacity:
 			raise ValueError(f"KVCache overflow: {end} > capacity {self.capacity}")
 		if self.k is None or self.k.shape[0] != B or self.k.dtype != k.dtype or self.k.device != k.device:
-			self.k = torch.empty((B, H, self.capacity, Dh), device=k.device, dtype=k.dtype)
-			self.v = torch.empty((B, H, self.capacity, Dh), device=v.device, dtype=v.dtype)
+			self.k = torch.zeros((B, H, self.capacity, Dh), device=k.device, dtype=k.dtype)
+			self.v = torch.zeros((B, H, self.capacity, Dh), device=v.device, dtype=v.dtype)
 		self.k[:, :, self.length:end] = k
 		self.v[:, :, self.length:end] = v
 		self.length = end

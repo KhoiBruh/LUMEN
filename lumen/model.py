@@ -333,6 +333,10 @@ class LumenModel(Module):
 		logits = self.decoder.lm_head(self.decoder.norm(h_next))[:, -1].float()
 		return logits, h_next
 
+	def compile_decode(self) -> None:
+		"""Opt-in torch.compile acceleration for incremental decode (LoopedCore K=1 fast-path)."""
+		self.core.compile_decode()
+
 	def init_cache(self) -> LumenCache:
 		return LumenCache(self)
 
