@@ -28,13 +28,13 @@ class StaticMemory(Module):
 		self.n, self.topk, self.cand = cfg.pkm_subkeys, cfg.pkm_topk, cfg.pkm_candidates
 		assert self.cand * self.cand >= self.topk
 		self.n_slots = self.n * self.n
-		self.sparse = bool(getattr(cfg, "pkm_sparse", True))
+		self.sparse = True
 		self.query_noise = float(getattr(cfg, "pkm_query_noise", 0.0))
 		self.balance_weight = float(getattr(cfg, "pkm_balance_weight", 0.0))
 		self.q_norm = RMSNorm(self.dh)
 		self.pkm_keys1 = Parameter(torch.randn(h, self.n, self.dsub) * 0.1)
 		self.pkm_keys2 = Parameter(torch.randn(h, self.n, self.dsub) * 0.1)
-		self.pkm_values = EmbeddingBag(h * self.n_slots, self.dh, mode="sum", sparse=self.sparse)
+		self.pkm_values = EmbeddingBag(h * self.n_slots, self.dh, mode="sum", sparse=True)
 		init.normal_(self.pkm_values.weight, std=0.02)
 		self.gated = GatedResidual(d, initial=cfg.memory_gate_init)
 		self.register_buffer("slot_counts", torch.zeros(h * self.n_slots))
@@ -62,10 +62,7 @@ class StaticMemory(Module):
 		offs = (torch.arange(self.h, device=z.device) * self.n_slots).view(1, 1, self.h, 1)
 		global_slot = (slot + offs).reshape(-1, self.topk)
 		w_flat = w.reshape(-1, self.topk).to(self.pkm_values.weight.dtype)
-		if self.sparse:
-			bag_out = self._sparse_bag_lookup(global_slot, w_flat)
-		else:
-			bag_out = self.pkm_values(global_slot, per_sample_weights=w_flat)
+		bag_out = self._sparse_bag_lookup(global_slot, w_flat)
 		out = bag_out.view(B, C, D).to(z.dtype)
 
 		if self.collect_stats and not compiler.is_compiling():

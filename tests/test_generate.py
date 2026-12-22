@@ -28,10 +28,9 @@ def test_incremental_logits_match_parallel_forward(model_type):
 		assert torch.allclose(inc, full[:, L - 1], atol=1e-5), L
 
 
-@pytest.mark.parametrize("use_qk_norm", [False, True])
 @pytest.mark.parametrize("batch_size", [1, 2])
-def test_kv_cache_matches_parallel_baseline(use_qk_norm, batch_size):
-	m = build_model(tiny_cfg(model_type="baseline", use_qk_norm=use_qk_norm)).eval()
+def test_kv_cache_matches_parallel_baseline(batch_size):
+	m = build_model(tiny_cfg(model_type="baseline")).eval()
 	x = torch.randint(0, 256, (batch_size, 32))
 	with torch.no_grad():
 		full = m(x)
@@ -46,7 +45,6 @@ def test_kv_cache_matches_parallel_baseline(use_qk_norm, batch_size):
 @pytest.mark.parametrize("core_window", [0, 3])
 def test_kv_cache_matches_parallel_lumen_fixed(core_window):
 	cfg = tiny_cfg(
-		use_qk_norm=True,
 		local_window=12, core_window=core_window,
 		enc_layers=2, dec_layers=2, core_layers=2, n_loops=3,
 	)
@@ -108,9 +106,9 @@ def test_kv_cache_matches_parallel_lumen_entropy_full_stack(delta, max_concepts)
 @pytest.mark.parametrize("kind", ["baseline", "lumen_fixed", "lumen_entropy"])
 def test_generate_cached_matches_uncached_greedy(kind):
 	if kind == "baseline":
-		cfg = tiny_cfg(model_type="baseline", use_qk_norm=True)
+		cfg = tiny_cfg(model_type="baseline")
 	elif kind == "lumen_fixed":
-		cfg = tiny_cfg(use_context_memory=True, context_chunk_size=3, use_router=True, use_qk_norm=True)
+		cfg = tiny_cfg(use_context_memory=True, context_chunk_size=3, use_router=True)
 	else:
 		cfg = tiny_cfg(
 			patcher="entropy", entropy_threshold=7.95, entropy_delta=0.05, max_patch_size=5,

@@ -10,7 +10,6 @@ dec_layers = 3
 local_window = 512
 patcher = "fixed"
 patch_size = 4
-use_qk_norm = true
 use_flex_attention = true
 d_core = 192
 n_heads_core = 4

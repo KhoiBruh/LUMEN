@@ -62,9 +62,9 @@ class LoopedCore(Module):
 		d = cfg.d_core
 		rope_max = cfg.max_seq_len + 1 if cfg.patcher != "fixed" else cfg.max_seq_len // cfg.patch_size + 1
 		self.rope_max = rope_max
-		rope = RotaryEmbedding(d // cfg.n_heads_core, rope_max, cfg.rope_base)
+		rope = RotaryEmbedding(d // cfg.n_heads_core, rope_max)
 		self.layers = ModuleList(
-			Block(d, cfg.n_heads_core, rope, cfg.ffn_mult, qk_norm=cfg.use_qk_norm)
+			Block(d, cfg.n_heads_core, rope, cfg.ffn_mult, qk_norm=True)
 			for _ in range(cfg.core_layers)
 		)
 		self.step_emb = Embedding(cfg.n_loops, d)
@@ -98,10 +98,8 @@ class LoopedCore(Module):
 		assert self.lp_hook_loop >= -1, f"lp_hook_loop={self.lp_hook_loop} must be >= -1"
 		self.active_loops = cfg.active_loops if getattr(cfg, "active_loops", 0) > 0 else cfg.n_loops
 		assert 1 <= self.active_loops <= cfg.n_loops, f"active_loops={self.active_loops} not in [1, {cfg.n_loops}]"
-		self.bypass_pkm = bool(getattr(cfg, "bypass_pkm", False))
 		self.bypass_context_memory = bool(getattr(cfg, "bypass_context_memory", False))
 		self.bypass_router = bool(getattr(cfg, "bypass_router", False))
-		self.bypass_latent_predictor = bool(getattr(cfg, "bypass_latent_predictor", False))
 		self.core_window = cfg.core_window
 		self.grad_ckpt = False
 		self.kfill_no_grad_before = 0
@@ -110,7 +108,7 @@ class LoopedCore(Module):
 		self._decode_pos_buf: torch.Tensor | None = None
 
 	def _eff_lp_loop(self) -> int:
-		if self.latent_predictor is None or self.bypass_latent_predictor:
+		if self.latent_predictor is None:
 			return -2
 		if self.lp_hook_loop < 0:
 			return -1
@@ -159,9 +157,9 @@ class LoopedCore(Module):
 			if (0 < self.core_window < h0.shape[1]) else None
 		)
 		rt = None if self.bypass_router else self.router
-		sm = None if self.bypass_pkm else self.static_memory
+		sm = self.static_memory
 		cm = None if self.bypass_context_memory else self.context_memory
-		lp = None if self.bypass_latent_predictor else self.latent_predictor
+		lp = self.latent_predictor
 		eff_lp = self._eff_lp_loop()
 		lp_preds = None
 
@@ -378,7 +376,7 @@ class LoopedCore(Module):
 		h = h0
 		rt = None if self.bypass_router else self.router
 		cm = None if self.bypass_context_memory else self.context_memory
-		lp = None if self.bypass_latent_predictor else self.latent_predictor
+		lp = self.latent_predictor
 		eff_lp = self._eff_lp_loop()
 		is_ouro = rt is not None
 		surv = torch.ones((B, 1), device=h0.device, dtype=torch.float32) if is_ouro else None
@@ -476,9 +474,9 @@ class LoopedCore(Module):
 
 		h = h0
 		rt = None if self.bypass_router else self.router
-		sm = None if self.bypass_pkm else self.static_memory
+		sm = self.static_memory
 		cm = None if self.bypass_context_memory else self.context_memory
-		lp = None if self.bypass_latent_predictor else self.latent_predictor
+		lp = self.latent_predictor
 		eff_lp = self._eff_lp_loop()
 		hard_exit = (rt is not None) and (not self.training) and (rt.threshold > 0.0)
 		if (

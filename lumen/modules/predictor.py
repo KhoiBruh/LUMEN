@@ -67,9 +67,7 @@ class LatentPredictor(Module):
 		self.steps = int(cfg.lp_steps)
 		self.loss_weight = float(cfg.lp_loss_weight)
 		self.feedback = bool(cfg.lp_feedback)
-		self.detach_feedback = bool(getattr(cfg, "lp_detach_feedback", True))
 		self.gate_init = float(getattr(cfg, "lp_gate_init", 0.05))
-		self.mask_false_neg = bool(getattr(cfg, "lp_mask_false_neg", True))
 		self.temp = float(cfg.lp_temp)
 		self.decay = float(cfg.lp_decay)
 		self.infonce_mode = str(getattr(cfg, "lp_infonce_mode", "batch"))
@@ -128,8 +126,7 @@ class LatentPredictor(Module):
 		if not self.feedback:
 			return h
 		B, L, M, D = preds.shape
-		use_detach = self.detach_feedback and (self.loss_weight > 0.0)
-		src = preds.detach() if use_detach else preds
+		src = preds.detach() if self.loss_weight > 0.0 else preds
 		src_n = rms_norm(src, (D,), eps=1e-6)
 		f_norm = self.gated.norm(self.fold_proj(src_n.reshape(B, L, M * D)))
 		gate_in = torch.cat([rms_norm(h, (D,), eps=1e-6), f_norm], dim=-1)
@@ -162,7 +159,7 @@ class LatentPredictor(Module):
 		k_all = normalize(targets.detach().float(), p=2, dim=-1, eps=1e-6).reshape(B * C, D)
 		col_valid = valid_mask.reshape(B * C)
 		b_off = (torch.arange(B, device=device) * C).unsqueeze(1)
-		tok_all = patch_tokens.reshape(B * C) if (self.mask_false_neg and patch_tokens is not None) else None
+		tok_all = patch_tokens.reshape(B * C) if patch_tokens is not None else None
 		col_arange = torch.arange(B * C, device=device).unsqueeze(0) if tok_all is not None else None
 		track_stats = self.collect_stats and (not compiler.is_compiling())
 
@@ -277,7 +274,7 @@ class LatentPredictor(Module):
 		B, C, M, D = preds.shape
 		device = preds.device
 		k_all = normalize(targets.detach().float(), p=2, dim=-1, eps=1e-6)  # [B, C, D]
-		tok_all = patch_tokens if (self.mask_false_neg and patch_tokens is not None) else None
+		tok_all = patch_tokens if patch_tokens is not None else None
 		col_idx = torch.arange(C, device=device).view(1, 1, C) if tok_all is not None else None
 		track_stats = self.collect_stats and (not compiler.is_compiling())
 

@@ -5,7 +5,6 @@ model_type = "baseline"
 d_model = 256
 n_layers = 4
 n_heads = 4
-use_qk_norm = true
 max_seq_len = 2048
 
 [train]

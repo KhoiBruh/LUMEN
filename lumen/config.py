@@ -20,7 +20,7 @@ class ModelConfig:
 	patcher: str = "fixed"  # "fixed" | "entropy" | "space"
 	patch_size: int = 4
 	# Entropy patcher (legacy v6.1/6.2, BLT-style): split when H(x_t | x_<t) > threshold (bits)
-	entropy_threshold: float = 2.0
+	entropy_threshold: float = 2.5
 	entropy_delta: float = 0.0  # optional jump H_t - H_{t-1} > delta (bits); 0 = off
 	max_patch_size: int = 16
 	entropy_max_concepts: int = 0  # >0: fixed concept buffer C for single-graph torch.compile (0 = dynamic)
@@ -34,10 +34,8 @@ class ModelConfig:
 	dec_global_layer: int = -1  # >=0: use full causal byte attention on this decoder layer (hybrid local:global, 0 extra params)
 	mtp_steps: int = 0  # >0: DeepSeek-V3 style sequential Multi-Byte Prediction steps (K extra bytes for lossless self-speculative decode)
 	mtp_loss_weight: float = 0.25  # auxiliary CE loss weight for MTP heads during training
-	mtp_hidden_mult: float = 1.0  # SwiGLU hidden multiplier inside lightweight MTP transition head
-	use_qk_norm: bool = False
+	mtp_hidden_mult: float = 0.75  # SwiGLU hidden multiplier inside lightweight MTP transition head
 	use_flex_attention: bool = False  # compiled sliding masks via FlexAttention (SDPA fallback when eager)
-	tie_embeddings: bool = False
 
 	# Reasoning core (Ouro looped core + post-core static memory PKM/Engram + loop-0 ContextMemory)
 	d_core: int = 256
@@ -45,7 +43,7 @@ class ModelConfig:
 	core_layers: int = 2  # layers in the shared block
 	n_loops: int = 4  # R (total allocated loop steps in step_emb)
 	active_loops: int = 0  # 0 = full n_loops; 1..n_loops = Loop Curriculum (fast early pretrain)
-	beta_init: float = 0.1
+	beta_init: float = 0.5
 	ffn_mult: float = 8 / 3
 	core_loop_film: bool = False  # True: per-loop AdaRMSNorm-Zero (s1, b1, g1, s2, b2, g2) inside LoopedCore blocks
 
@@ -60,7 +58,6 @@ class ModelConfig:
 	pkm_subkeys: int = 64
 	pkm_topk: int = 32
 	pkm_candidates: int = 16
-	pkm_sparse: bool = True  # single flattened EmbeddingBag(sparse=True) for O(touched) VRAM/updates
 	pkm_query_noise: float = 0.0  # training-only Gaussian jitter on PKM queries to boost slot coverage
 	pkm_balance_weight: float = 0.0  # auxiliary subkey load-balancing loss weight
 	# Static memory (post-core DeepSeek-style Engram): byte->patch pseudo-token then hashed n-gram lookup.
@@ -68,13 +65,11 @@ class ModelConfig:
 	engram_heads: int = 8  # heads per n-gram order
 	engram_head_dim: int = 16  # embedding dim per head -> embed_per_order = engram_heads * engram_head_dim
 	engram_vocab_size: int = 8192  # base prime table rows per head (unique prime per order/head)
-	engram_sparse: bool = True  # sparse Embedding table (SparseRowRMS, O(touched) grads/updates)
 	engram_lowercase: bool = True  # ASCII lowercase bytes before patch hashing
 	engram_seed: int = 0  # odd multiplicative-XOR n-gram hash multipliers seed
 	engram_kernel_size: int = 4  # causal depthwise short-conv kernel size
 	engram_dilation: int = 0  # 0 = engram_max_ngram_size (DeepSeek Engram default)
 	# Fast-pretrain stage bypasses (keep weights in checkpoint for strict=True transfer, skip compute)
-	bypass_pkm: bool = False
 	bypass_context_memory: bool = False
 	bypass_fast_mem: bool = False
 	bypass_router: bool = False
@@ -86,23 +81,20 @@ class ModelConfig:
 	router_ponder_weight: float = 1e-3
 	router_target_depth: float = 0.0  # 0 = auto 0.75 * n_loops
 	router_threshold: float = 0.0  # 0 = soft routing in eval; >0 = hard early exit tau in eval/inference
-	ouro_kl_weight: float = 1e-2  # PonderNet KL(q || Geometric(1/target_depth)) weight
+	ouro_kl_weight: float = 2e-2  # PonderNet KL(q || Geometric(1/target_depth)) weight
 	ouro_aux_weight: float = 0.25  # Ouro standalone random-loop decoder CE auxiliary loss weight (0 = off)
 	ouro_aux_batch_frac: float = 1.0  # fraction of batch items decoded for Ouro aux loss (0 < frac <= 1)
 	# LatentPredictor auxiliary reasoning sub-core (multi-concept lookahead in d_core, 0 KV-cache overhead)
 	use_latent_predictor: bool = False
 	lp_steps: int = 3  # M >= 1 future concepts to predict (i+1 .. i+M)
-	lp_loss_weight: float = 0.05  # auxiliary InfoNCE loss weight
+	lp_loss_weight: float = 0.04  # auxiliary InfoNCE loss weight
 	lp_hidden_mult: float = 1.0  # SwiGLU hidden multiplier inside shared rollout cell
 	lp_hook_loop: int = 1  # loop index r in 0..n_loops-1 (-1 = post-core after out_norm)
 	lp_feedback: bool = True  # True: inject folded foresight onto latent bus; False: aux head only
-	lp_detach_feedback: bool = True  # detach rollout preds before folding back so LM-CE trains only fusion/gate
 	lp_gate_init: float = 0.05  # quiet initial residual scale on foresight injection
-	lp_mask_false_neg: bool = True  # mask duplicate lexical patch tokens in InfoNCE negatives
 	lp_temp: float = 0.1  # InfoNCE temperature tau
 	lp_decay: float = 0.5  # geometric horizon discount gamma^(m-1) across m=1..M
 	lp_infonce_mode: str = "batch"  # "batch" ([B*C, B*C]) | "sample" ([B, C, C] via bmm, ~32x lower VRAM at 40M)
-	bypass_latent_predictor: bool = False  # fast-stage bypass keeping weights in checkpoint
 
 	# Baseline (dense causal byte transformer)
 	d_model: int = 256
@@ -111,7 +103,6 @@ class ModelConfig:
 	baseline_window: int = 0  # 0 = full causal attention; >0 = local sliding window (e.g. 32 for symmetric entropy LM)
 
 	max_seq_len: int = 1024
-	rope_base: float = 10000.0
 
 
 @dataclass
@@ -130,7 +121,6 @@ class TrainConfig:
 	pkm_lr_mult: float = 5.0  # LR multiplier for sparse PKM value slots
 	pkm_key_lr_mult: float = 2.0  # LR multiplier for PKM keys/norms/gate
 	min_lr_ratio: float = 0.1  # cosine floor, fraction of peak LR
-	ema_decay: float = 0.0  # >0: save EMA weights instead of raw final weights
 	lr_schedule: str = "cosine"  # "cosine" | "wsd" (constant, then linear cooldown)
 	cooldown_ratio: float = 0.2  # wsd: fraction of training spent cooling down to 0
 	weight_decay: float = 0.0

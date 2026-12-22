@@ -23,7 +23,7 @@ from .model import (
 	bpb, build_model, count_active_params, count_params, count_pkm_params,
 	flops_per_byte, lm_loss,
 )
-from .optim import build_optimizers, clip_dense_grad_norm_, is_sparse_static_param
+from .optim import build_optimizers, clip_dense_grad_norm_
 
 
 def lr_factor(
@@ -122,7 +122,6 @@ def save_checkpoint(
 	model: torch.nn.Module,
 	opts: list[torch.optim.Optimizer],
 	step: int,
-	ema: dict[str, torch.Tensor] | None,
 	run_ce: float | None,
 	elapsed: float,
 	backup_target: Path | None = None,
@@ -139,7 +138,6 @@ def save_checkpoint(
 		"elapsed": elapsed,
 		"rng_torch": torch.get_rng_state(),
 		"rng_cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
-		"ema": ema,
 	}
 	state_tmp = out / "trainer_state.pt.tmp"
 	torch.save(state, state_tmp)
@@ -152,8 +150,8 @@ def load_checkpoint(
 	model: torch.nn.Module,
 	opts: list[torch.optim.Optimizer],
 	device: str,
-) -> tuple[int, dict[str, torch.Tensor] | None, float | None, float]:
-	"""Restore model, optimizers, EMA, and RNG state from out/trainer_state.pt."""
+) -> tuple[int, float | None, float]:
+	"""Restore model, optimizers, and RNG state from out/trainer_state.pt."""
 	model_p = out / "model.safetensors"
 	state_p = out / "trainer_state.pt"
 	load_model(model, str(model_p), strict=True)
@@ -176,7 +174,6 @@ def load_checkpoint(
 
 	return (
 		int(state["step"]) + 1,
-		state.get("ema"),
 		state.get("run_ce"),
 		float(state.get("elapsed", 0.0)),
 	)
@@ -273,22 +270,11 @@ def main():
 		pkm_lr_mult=tc.pkm_lr_mult, pkm_key_lr_mult=tc.pkm_key_lr_mult,
 	)
 
-	# Track EMA only on dense trainable parameters (skip massive sparse static-memory tables).
-	ema = None
-	if tc.ema_decay > 0:
-		ema = {
-			n: p.detach().clone()
-			for n, p in model.named_parameters()
-			if p.requires_grad and not is_sparse_static_param(model, n)
-		}
-
 	start_step = 0
 	run_ce = None
 	elapsed_offset = 0.0
 	if can_resume:
-		start_step, loaded_ema, run_ce, elapsed_offset = load_checkpoint(out, model, opts, device)
-		if loaded_ema is not None:
-			ema = loaded_ema
+		start_step, run_ce, elapsed_offset = load_checkpoint(out, model, opts, device)
 		print(f"resumed from {out} at step {start_step} (prev elapsed {elapsed_offset:.1f}s)")
 
 	fwd = torch.compile(model) if tc.compile else model
@@ -332,7 +318,6 @@ def main():
 	use_lp = (
 		mc.model_type == "lumen"
 		and mc.use_latent_predictor
-		and not mc.bypass_latent_predictor
 		and mc.lp_loss_weight > 0.0
 		and tc.train_mode != "knowledge_fill"
 	)
@@ -341,7 +326,7 @@ def main():
 		and (
 			(mc.use_router and not mc.bypass_router)
 			or (
-				mc.use_static_memory and not mc.bypass_pkm
+				mc.use_static_memory
 				and getattr(mc, "static_memory_type", "pkm") == "pkm"
 				and mc.pkm_balance_weight > 0.0
 			)
@@ -376,14 +361,10 @@ def main():
 			cm = getattr(getattr(model, "core", None), "context_memory", None)
 			rt = getattr(getattr(model, "core", None), "router", None)
 			lp = getattr(getattr(model, "core", None), "latent_predictor", None)
-			if getattr(getattr(model, "core", None), "bypass_pkm", False):
-				sm = None
 			if getattr(getattr(model, "core", None), "bypass_context_memory", False):
 				cm = None
 			if getattr(getattr(model, "core", None), "bypass_router", False):
 				rt = None
-			if getattr(getattr(model, "core", None), "bypass_latent_predictor", False):
-				lp = None
 			pt = getattr(model, "patcher", None)
 			has_pt_stats = pt is not None and hasattr(pt, "health_stats")
 			if sm is not None or cm is not None or rt is not None or has_pt_stats or lp is not None:
@@ -497,12 +478,6 @@ def main():
 
 		model.zero_grad(set_to_none=True)
 
-		if ema is not None:
-			with torch.no_grad():
-				for n, p in model.named_parameters():
-					if n in ema:
-						ema[n].mul_(tc.ema_decay).add_(p.detach(), alpha=1 - tc.ema_decay)
-
 		ce_v = ce.item() if step % tc.log_every == 0 else None
 		if ce_v is not None:
 			if not math.isfinite(ce_v):
@@ -526,16 +501,9 @@ def main():
 			log.writerow([step, (step + 1) * bytes_per_step, "", "", val, f, ""])
 
 		if tc.save_every and step and step % tc.save_every == 0:
-			save_checkpoint(out, model, opts, step, ema, run_ce, elapsed_offset + (time.time() - t0), backup_target=backup_target)
+			save_checkpoint(out, model, opts, step, run_ce, elapsed_offset + (time.time() - t0), backup_target=backup_target)
 
-	if ema is not None:
-		with torch.no_grad():
-			for n, p in model.named_parameters():
-				if n in ema:
-					p.copy_(ema[n])
-		print(f"applied EMA weights (decay={tc.ema_decay})")
-
-	save_checkpoint(out, model, opts, tc.steps, ema, run_ce, elapsed_offset + (time.time() - t0), backup_target=backup_target)
+	save_checkpoint(out, model, opts, tc.steps, run_ce, elapsed_offset + (time.time() - t0), backup_target=backup_target)
 	log_f.close()
 	print(f"done in {elapsed_offset + (time.time() - t0):.0f}s -> {out}")
 

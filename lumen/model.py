@@ -130,8 +130,6 @@ class LumenModel(Module):
 		self.kfill_no_grad_encoder = False
 		_init_weights(self)
 		init.normal_(self.core.step_emb.weight, std=self.core.step_emb.weight.shape[1] ** -0.5)
-		if cfg.tie_embeddings:
-			self.decoder.lm_head.weight = self.encoder.embed.weight
 
 	def set_grad_ckpt(self, on: bool):
 		self.encoder.grad_ckpt = on
@@ -147,17 +145,11 @@ class LumenModel(Module):
 			return name.startswith("patcher.ent_lm.")
 
 		def _apply_bypasses():
-			if self.core.bypass_pkm and self.core.static_memory is not None:
-				for p in self.core.static_memory.parameters():
-					p.requires_grad_(False)
 			if self.core.bypass_context_memory and self.core.context_memory is not None:
 				for p in self.core.context_memory.parameters():
 					p.requires_grad_(False)
 			if self.core.bypass_router and self.core.router is not None:
 				for p in self.core.router.parameters():
-					p.requires_grad_(False)
-			if self.core.bypass_latent_predictor and self.core.latent_predictor is not None:
-				for p in self.core.latent_predictor.parameters():
 					p.requires_grad_(False)
 			if self.decoder.bypass_fast_mem and self.decoder.fast_mem is not None:
 				for p in self.decoder.fast_mem.parameters():
@@ -219,7 +211,7 @@ class LumenModel(Module):
 
 	def _engram_active(self) -> bool:
 		sm = self.core.static_memory
-		return sm is not None and getattr(sm, "requires_tokens", False) and not self.core.bypass_pkm
+		return sm is not None and getattr(sm, "requires_tokens", False)
 
 	def _compute_patch_tokens(self, x: Tensor, patch_ids: Tensor) -> Tensor | None:
 		"""Hash each patch's raw bytes -> Engram pseudo-token IDs [B, C] (None unless Engram active)."""
@@ -271,21 +263,19 @@ class LumenModel(Module):
 			if (
 				return_aux
 				and lp is not None
-				and not self.core.bypass_latent_predictor
 				and lp.loss_weight > 0.0
 				and not self.kfill_no_grad_encoder
 				and self.core.kfill_no_grad_before < self.core.active_loops
 			):
 				lp_targets, lp_valid = self.encoder.pool_raw_targets(x, self.patcher, patch_ids, lp.steps)
-				if lp.mask_false_neg:
-					if patch_ids.ndim == 1:
-						lp_tokens = compute_fixed_chunk_tokens(
-							x, self.cfg.patch_size, self.cfg.max_patch_size, lowercase=False
-						)
-					else:
-						lp_tokens = compute_patch_tokens(
-							x, patch_ids, lp_targets.shape[1], self.cfg.max_patch_size, lowercase=False
-						)
+				if patch_ids.ndim == 1:
+					lp_tokens = compute_fixed_chunk_tokens(
+						x, self.cfg.patch_size, self.cfg.max_patch_size, lowercase=False
+					)
+				else:
+					lp_tokens = compute_patch_tokens(
+						x, patch_ids, lp_targets.shape[1], self.cfg.max_patch_size, lowercase=False
+					)
 			if want_ouro_aux:
 				h, aux, h_rand = self.core(
 					h0, return_aux=True, return_rand_state=True, tokens=tokens,
@@ -627,9 +617,9 @@ class BaselineModel(Module):
 		self.cfg = cfg
 		d = cfg.d_model
 		self.embed = Embedding(cfg.vocab_size, d)
-		rope = RotaryEmbedding(d // cfg.n_heads, cfg.max_seq_len, cfg.rope_base)
+		rope = RotaryEmbedding(d // cfg.n_heads, cfg.max_seq_len)
 		self.layers = ModuleList(
-			Block(d, cfg.n_heads, rope, cfg.ffn_mult, qk_norm=cfg.use_qk_norm)
+			Block(d, cfg.n_heads, rope, cfg.ffn_mult, qk_norm=True)
 			for _ in range(cfg.n_layers)
 		)
 		self.norm = RMSNorm(d)
@@ -757,29 +747,21 @@ def flops_per_byte(model: Module) -> float:
 		sm = model.core.static_memory
 		lp = model.core.latent_predictor
 		lp_params = sum(p.numel() for p in lp.parameters()) if lp is not None else 0
-		lp_active = (
-			lp.active_params_estimate()
-			if (lp is not None and not model.core.bypass_latent_predictor)
-			else 0
-		)
+		lp_active = lp.active_params_estimate() if lp is not None else 0
 		avg_p = max(cfg.patch_size, 1)
 		if sm is not None and getattr(sm, "is_engram", False):
 			sm_params = sum(p.numel() for p in sm.parameters())
 			sparse_val = sm.embedding.weight.numel()
 			static_dense = sm_params - sparse_val
 			loop_core = sum(p.numel() for p in model.core.parameters()) - sm_params - lp_params
-			engram_active = 0
-			if not model.core.bypass_pkm:
-				engram_active = sm.active_params_estimate()
+			engram_active = sm.active_params_estimate()
 			core = (loop_core * model.core.active_loops + static_dense + engram_active + lp_active) / avg_p
 			return 6 * (enc + dec + core)
 
 		pkm_val = sm.pkm_values.weight.numel() if sm is not None else 0
 		core_dense = sum(p.numel() for p in model.core.parameters()) - pkm_val - lp_params
 		# PKM compute per concept: 2 * n_subkeys * (dh/2) * h + topk * dh * h
-		pkm_active = 0
-		if sm is not None and not model.core.bypass_pkm:
-			pkm_active = sm.h * (sm.n * sm.dh + sm.topk * sm.dh)
+		pkm_active = sm.h * (sm.n * sm.dh + sm.topk * sm.dh) if sm is not None else 0
 		core = (core_dense * model.core.active_loops + pkm_active + lp_active) / avg_p
 		return 6 * (enc + dec + core)
 

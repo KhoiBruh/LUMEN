@@ -32,9 +32,9 @@ class ByteEncoder(Module):
 		d = cfg.d_lang
 		assert d % cfg.n_heads_lang == 0
 		self.embed = Embedding(cfg.vocab_size, d)
-		rope = RotaryEmbedding(d // cfg.n_heads_lang, cfg.max_seq_len, cfg.rope_base)
+		rope = RotaryEmbedding(d // cfg.n_heads_lang, cfg.max_seq_len)
 		self.layers = ModuleList(
-			Block(d, cfg.n_heads_lang, rope, qk_norm=cfg.use_qk_norm)
+			Block(d, cfg.n_heads_lang, rope, qk_norm=True)
 			for _ in range(cfg.enc_layers)
 		)
 		self.norm = RMSNorm(d)

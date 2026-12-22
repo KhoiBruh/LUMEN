@@ -102,9 +102,9 @@ class ByteDecoder(Module):
 			assert self.global_layer < cfg.dec_layers
 		self.bypass_fast_mem = bool(getattr(cfg, "bypass_fast_mem", False))
 		d = cfg.d_lang
-		rope = RotaryEmbedding(d // cfg.n_heads_lang, cfg.max_seq_len, cfg.rope_base)
+		rope = RotaryEmbedding(d // cfg.n_heads_lang, cfg.max_seq_len)
 		self.layers = ModuleList(
-			Block(d, cfg.n_heads_lang, rope, qk_norm=cfg.use_qk_norm)
+			Block(d, cfg.n_heads_lang, rope, qk_norm=True)
 			for _ in range(cfg.dec_layers)
 		)
 		self.to_lang = Linear(cfg.d_core, d, bias=False)
@@ -115,7 +115,7 @@ class ByteDecoder(Module):
 			assert self.multi_slot_layer < cfg.dec_layers
 			self.multi_slot = MultiSlotLocalCross(
 				d, cfg.n_heads_lang, cfg.d_core,
-				n_slots=cfg.dec_multi_slot_k, qk_norm=cfg.use_qk_norm
+				n_slots=cfg.dec_multi_slot_k, qk_norm=True
 			)
 		if self.fast_mem_layer >= 0:
 			assert self.fast_mem_layer < cfg.dec_layers

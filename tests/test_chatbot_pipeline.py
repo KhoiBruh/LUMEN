@@ -40,7 +40,6 @@ def _pkm_tiny_cfg(**over):
 		pkm_subkeys=8,
 		pkm_topk=4,
 		pkm_candidates=4,
-		pkm_sparse=True,
 		pkm_query_noise=0.05,
 		pkm_balance_weight=1e-2,
 		use_context_memory=True,
@@ -188,17 +187,15 @@ def test_checkpoint_save_and_resume(tmp_path: Path):
 		o.step()
 	m.zero_grad(set_to_none=True)
 
-	ema = {"encoder.embed.weight": m.encoder.embed.weight.detach().clone()}
-	save_checkpoint(tmp_path, m, opts, step=7, ema=ema, run_ce=2.5, elapsed=12.3)
+	save_checkpoint(tmp_path, m, opts, step=7, run_ce=2.5, elapsed=12.3)
 
 	m2 = LumenModel(cfg)
 	opts2 = build_optimizers(m2, 3e-3, pkm_lr_mult=5.0)
-	next_step, ema2, run_ce2, el2 = load_checkpoint(tmp_path, m2, opts2, "cpu")
+	next_step, run_ce2, el2 = load_checkpoint(tmp_path, m2, opts2, "cpu")
 	assert next_step == 8
 	assert run_ce2 == pytest.approx(2.5)
 	assert el2 == pytest.approx(12.3)
 	assert torch.equal(m2.core.static_memory.pkm_values.weight, m.core.static_memory.pkm_values.weight)
-	assert torch.equal(ema2["encoder.embed.weight"], ema["encoder.embed.weight"])
 	# Verify SparseRowRMS state restored
 	sp_opt = [o for o in opts2 if isinstance(o, SparseRowRMS)][0]
 	sp_state = sp_opt.state[m2.core.static_memory.pkm_values.weight]
@@ -382,18 +379,16 @@ def test_loop_curriculum_and_bypass_strict_transfer():
 	cfg_1a = _pkm_tiny_cfg(
 		patcher="fixed", patch_size=5, n_loops=4, active_loops=2,
 		pkm_query_noise=0.0,
-		bypass_pkm=True, bypass_context_memory=True, bypass_fast_mem=True, bypass_router=True,
+		bypass_context_memory=True, bypass_fast_mem=True, bypass_router=True,
 		max_seq_len=60,
 	)
 	m1a = LumenModel(cfg_1a).train()
 	m1a.apply_freeze_policy("none")
-	assert not m1a.core.static_memory.pkm_values.weight.requires_grad
 	assert not m1a.core.context_memory.w_q.weight.requires_grad
 	assert not m1a.decoder.fast_mem.w_q.weight.requires_grad
 	assert not m1a.core.router.proj.weight.requires_grad
 
 	opts = build_optimizers(m1a, 3e-3)
-	assert not any(isinstance(o, SparseRowRMS) for o in opts)
 	x = torch.randint(0, 256, (2, 30))
 	loss, _ = lm_loss(m1a(x), torch.roll(x, -1, dims=1))
 	loss.backward()
@@ -405,7 +400,7 @@ def test_loop_curriculum_and_bypass_strict_transfer():
 	cfg_1b = _pkm_tiny_cfg(
 		patcher="fixed", patch_size=5, n_loops=4, active_loops=4,
 		pkm_query_noise=0.0,
-		bypass_pkm=False, bypass_context_memory=False, bypass_fast_mem=False, bypass_router=False,
+		bypass_context_memory=False, bypass_fast_mem=False, bypass_router=False,
 		max_seq_len=60,
 	)
 	m1b = LumenModel(cfg_1b).eval()
@@ -428,7 +423,7 @@ def test_backup_sync_and_restore(tmp_path: Path):
 	backup_target = resolve_backup_dir(str(backup_root), out_dir)
 	assert backup_target == backup_root / "demo_run"
 
-	save_checkpoint(out_dir, m, opts, step=12, ema=None, run_ce=1.5, elapsed=4.2, backup_target=backup_target)
+	save_checkpoint(out_dir, m, opts, step=12, run_ce=1.5, elapsed=4.2, backup_target=backup_target)
 	assert (backup_target / "model.safetensors").exists()
 	assert (backup_target / "trainer_state.pt").exists()
 	assert (backup_target / "config.json").exists()
@@ -439,7 +434,7 @@ def test_backup_sync_and_restore(tmp_path: Path):
 	assert restore_from_backup(fresh_out, backup_target) is True
 	m2 = LumenModel(cfg)
 	opts2 = build_optimizers(m2, 3e-3)
-	next_step, _, run_ce2, _ = load_checkpoint(fresh_out, m2, opts2, "cpu")
+	next_step, run_ce2, _ = load_checkpoint(fresh_out, m2, opts2, "cpu")
 	assert next_step == 13 and run_ce2 == pytest.approx(1.5)
 
 

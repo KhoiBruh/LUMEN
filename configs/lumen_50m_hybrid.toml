@@ -22,7 +22,6 @@ dec_fast_mem_layer = 2
 dec_fast_mem_heads = 4
 dec_fast_mem_chunk = 64
 dec_global_layer = 2
-use_qk_norm = true
 use_flex_attention = true
 d_core = 780
 n_heads_core = 10

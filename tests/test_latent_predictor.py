@@ -261,19 +261,10 @@ def test_latent_predictor_optim_grouping_grads_ckpt_bypass_and_training():
 	m.apply_freeze_policy("none")
 	assert all(p.requires_grad for p in m.core.latent_predictor.parameters())
 
-	# bypass_latent_predictor freezes LP params and matches eval cached parity.
-	m_byp = LumenModel(_lp_cfg(patcher="space", lp_feedback=True, bypass_latent_predictor=True)).train()
-	m_byp.apply_freeze_policy("none")
-	assert all(not p.requires_grad for p in m_byp.core.latent_predictor.parameters())
-	m_byp.eval()
-	with torch.no_grad():
-		x1 = x[:1]
-		assert torch.allclose(m_byp(x1), _run_chunks(m_byp, x1, [1] * 32), atol=2e-4)
-
 	# 6 optimizer steps reduce both LM CE and lp_loss.
 	cfg_train = _lp_cfg(
 		patcher="space", entropy_max_concepts=16, lp_hook_loop=0,
-		lp_feedback=True, lp_detach_feedback=True, lp_loss_weight=0.5,
+		lp_feedback=True, lp_loss_weight=0.5,
 	)
 	mt = LumenModel(cfg_train).train()
 	opts = build_optimizers(mt, 5e-3)
@@ -315,7 +306,7 @@ def test_false_negative_collision_masking():
 	from lumen.modules.engram import compute_patch_tokens
 
 	torch.manual_seed(7)
-	m = LumenModel(_lp_cfg(patcher="space", max_patch_size=12, lp_mask_false_neg=True, lp_temp=0.1)).train()
+	m = LumenModel(_lp_cfg(patcher="space", max_patch_size=12, lp_temp=0.1)).train()
 	x = torch.tensor([list(b"dog cat dog cat dog cat ")], dtype=torch.long)
 	with torch.no_grad():
 		pids, _ = m.patcher.patch_ids_and_avail(x)
@@ -330,9 +321,7 @@ def test_false_negative_collision_masking():
 				preds[:, : C - sh, k, :] = targets[:, sh:, :]
 
 	lp = m.core.latent_predictor
-	lp.mask_false_neg = False
 	loss_unmasked = lp.compute_loss(preds, targets, valid, patch_tokens=None)
-	lp.mask_false_neg = True
 	loss_masked = lp.compute_loss(preds, targets, valid, patch_tokens=toks)
 	st = lp.health_stats()
 

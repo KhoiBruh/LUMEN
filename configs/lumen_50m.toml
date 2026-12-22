@@ -25,7 +25,6 @@ dec_global_layer = 2
 mtp_steps = 5
 mtp_loss_weight = 0.25
 mtp_hidden_mult = 0.75
-use_qk_norm = true
 use_flex_attention = true
 d_core = 768
 n_heads_core = 12

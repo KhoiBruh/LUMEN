@@ -26,7 +26,7 @@ def _engram_cfg(**kw) -> ModelConfig:
 	base = dict(
 		use_static_memory=True, static_memory_type="engram",
 		engram_max_ngram_size=3, engram_heads=2, engram_head_dim=8,
-		engram_vocab_size=64, engram_sparse=True,
+		engram_vocab_size=64,
 	)
 	base.update(kw)
 	return tiny_cfg(**base)
@@ -358,34 +358,12 @@ def test_engram_freeze_counts_flops_and_checkpoint_resume(tmp_path: Path):
 	m.apply_freeze_policy("none")
 	assert all(p.requires_grad for p in sm.parameters())
 
-	# bypass_pkm freezes static memory and disables token/hash path even in cached mode.
-	cfg_bypass = _engram_cfg(
-		d_core=32, n_heads_core=2, n_loops=2, patch_size=4,
-		use_context_memory=False, use_router=False, bypass_pkm=True,
-	)
-	m_bypass = LumenModel(cfg_bypass).train()
-	m_bypass.apply_freeze_policy("none")
-	assert not m_bypass.core.static_memory.embedding.weight.requires_grad
-	assert not m_bypass._engram_active()
 	x = torch.randint(0, 256, (1, 32))
-	m_bypass.eval()
-	with torch.no_grad():
-		full_b = m_bypass(x)
-		cache = m_bypass.init_cache()
-		inc_b = torch.cat([m_bypass.forward_cached(x[:, i:i + 1], cache) for i in range(32)], dim=1)
-	assert torch.allclose(full_b, inc_b, atol=1e-5)
 
-	# Checkpoint save/load with sparse optimizer, EMA skipping sparse table, strict resume.
+	# Checkpoint save/load with sparse optimizer and strict resume.
 	m = LumenModel(cfg).train()
 	m.apply_freeze_policy("none")
 	opts = build_optimizers(m, 3e-3, pkm_lr_mult=4.0, pkm_key_lr_mult=2.0)
-	ema = {
-		n: p.detach().clone()
-		for n, p in m.named_parameters()
-		if p.requires_grad and not is_sparse_static_param(m, n)
-	}
-	assert "core.static_memory.embedding.weight" not in ema
-	assert "core.static_memory.value_proj.weight" in ema
 	y = torch.roll(x, -1, dims=1)
 	for _ in range(2):
 		loss, _ = lm_loss(m(x), y)
@@ -395,14 +373,12 @@ def test_engram_freeze_counts_flops_and_checkpoint_resume(tmp_path: Path):
 		m.zero_grad(set_to_none=True)
 	out = tmp_path / "run"
 	out.mkdir()
-	save_checkpoint(out, m, opts, step=2, ema=ema, run_ce=1.25, elapsed=1.5)
+	save_checkpoint(out, m, opts, step=2, run_ce=1.25, elapsed=1.5)
 
 	m2 = LumenModel(cfg)
 	opts2 = build_optimizers(m2, 3e-3, pkm_lr_mult=4.0, pkm_key_lr_mult=2.0)
-	next_step, loaded_ema, run_ce, elapsed = load_checkpoint(out, m2, opts2, "cpu")
+	next_step, run_ce, elapsed = load_checkpoint(out, m2, opts2, "cpu")
 	assert next_step == 3 and run_ce == pytest.approx(1.25) and elapsed == pytest.approx(1.5)
-	assert torch.equal(loaded_ema["core.static_memory.value_proj.weight"], ema["core.static_memory.value_proj.weight"])
-	assert "core.static_memory.embedding.weight" not in loaded_ema
 	m.eval(); m2.eval()
 	with torch.no_grad():
 		assert torch.allclose(m(x), m2(x), atol=1e-6)
@@ -417,36 +393,6 @@ def test_engram_freeze_counts_flops_and_checkpoint_resume(tmp_path: Path):
 		o.step()
 	m2.zero_grad(set_to_none=True)
 	assert (sm2.embedding.weight.detach() - before).abs().sum().item() > 0
-
-
-def test_engram_dense_fallback_uses_value_lr_group():
-	torch.manual_seed(6)
-	cfg = _engram_cfg(
-		d_core=32, n_heads_core=2, n_loops=2, core_layers=1, enc_layers=1, dec_layers=1,
-		patcher="fixed", patch_size=4, use_context_memory=False, use_router=False,
-		engram_sparse=False,
-	)
-	m = LumenModel(cfg).train()
-	sm = m.core.static_memory
-	assert not sm.sparse
-	assert not is_sparse_static_param(m, "core.static_memory.embedding.weight")
-	muon, adamw_base, adamw_pkm, sparse = split_params_detailed(m)
-	assert not sparse
-	assert not any(n == "core.static_memory.embedding.weight" for n, _ in muon + adamw_base)
-	assert "core.static_memory.embedding.weight" in {n for n, _ in adamw_pkm}
-
-	opts = build_optimizers(m, 3e-3, pkm_lr_mult=4.0, pkm_key_lr_mult=2.0)
-	adam = next(o for o in opts if isinstance(o, torch.optim.AdamW))
-	lrs = {id(p): g["lr"] for g in adam.param_groups for p in g["params"]}
-	assert lrs[id(sm.embedding.weight)] == pytest.approx(0.012)
-	assert lrs[id(sm.value_proj.weight)] == pytest.approx(0.006)
-
-	x = torch.randint(0, 256, (2, 32))
-	y = torch.roll(x, -1, dims=1)
-	loss, _ = lm_loss(m(x), y)
-	loss.backward()
-	assert sm.embedding.weight.grad is not None and not sm.embedding.weight.grad.is_sparse
-	assert torch.isfinite(sm.embedding.weight.grad).all()
 
 
 def test_ouro_hard_exit_mixed_concepts_cached_parity_with_engram():

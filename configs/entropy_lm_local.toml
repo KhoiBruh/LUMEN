@@ -7,7 +7,6 @@ d_model = 256
 n_layers = 4
 n_heads = 4
 baseline_window = 32
-use_qk_norm = true
 use_flex_attention = true
 max_seq_len = 4096
 

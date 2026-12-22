@@ -138,7 +138,7 @@ class EngramMemory(Module):
 		self.embed_per_order = self.n_heads * self.head_dim
 		self.embed_dim = self.n_orders * self.embed_per_order
 		self.n_heads_total = self.n_orders * self.n_heads
-		self.sparse = bool(getattr(cfg, "engram_sparse", True))
+		self.sparse = True
 		self.balance_weight = 0.0  # no load-balance aux loss (deterministic hashing)
 		self.query_noise = 0.0
 		self.lowercase = bool(getattr(cfg, "engram_lowercase", True))
@@ -172,7 +172,7 @@ class EngramMemory(Module):
 		mul = torch.randint(0, 1 << 30, (self.max_order,), generator=gen, dtype=torch.long) * 2 + 1
 		self.register_buffer("multipliers", mul, persistent=False)
 
-		self.embedding = Embedding(total_rows, self.head_dim, sparse=self.sparse)
+		self.embedding = Embedding(total_rows, self.head_dim, sparse=True)
 		self.reset_embedding_()
 
 		self.query_norm = RMSNorm(d)
@@ -229,10 +229,7 @@ class EngramMemory(Module):
 	def _lookup(self, idx: Tensor) -> Tensor:
 		B, L, _ = idx.shape
 		flat = idx.reshape(-1)
-		if self.sparse:
-			emb = self._embedding_lookup(flat)
-		else:
-			emb = self.embedding(flat)
+		emb = self._embedding_lookup(flat)
 		if self.collect_stats and not compiler.is_compiling():
 			with torch.no_grad():
 				self.slot_counts.index_add_(0, flat, torch.ones_like(flat, dtype=self.slot_counts.dtype))
