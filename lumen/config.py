@@ -92,6 +92,7 @@ class ModelConfig:
 	router_threshold: float = 0.0  # 0 = soft routing in eval; >0 = hard early exit tau in eval/inference
 	ouro_kl_weight: float = 1e-2  # PonderNet KL(q || Geometric(1/target_depth)) weight
 	ouro_aux_weight: float = 0.25  # Ouro standalone random-loop decoder CE auxiliary loss weight (0 = off)
+	ouro_aux_batch_frac: float = 1.0  # fraction of batch items decoded for Ouro aux loss (0 < frac <= 1)
 	# LatentPredictor auxiliary reasoning sub-core (multi-concept lookahead in d_core, 0 KV-cache overhead)
 	use_latent_predictor: bool = False
 	lp_steps: int = 3  # M >= 1 future concepts to predict (i+1 .. i+M)

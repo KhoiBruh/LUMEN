@@ -299,8 +299,17 @@ class LumenModel(Module):
 				)
 				h_rand = None
 			if want_ouro_aux and h_rand is not None:
-				rand_logits = self.decoder(h_bytes, h_rand, avail)
-				_, rand_ce = lm_loss(rand_logits, mtp_targets, loss_mask=mtp_loss_mask)
+				frac = float(getattr(self.cfg, "ouro_aux_batch_frac", 1.0))
+				b_cur = h_bytes.shape[0]
+				if 0.0 < frac < 1.0 and b_cur > 1:
+					b_sub = max(1, int(round(b_cur * frac)))
+					av_sub = avail if avail.ndim == 1 else avail[:b_sub]
+					lm_sub = None if mtp_loss_mask is None else mtp_loss_mask[:b_sub]
+					rand_logits = self.decoder(h_bytes[:b_sub], h_rand[:b_sub], av_sub)
+					_, rand_ce = lm_loss(rand_logits, mtp_targets[:b_sub], loss_mask=lm_sub)
+				else:
+					rand_logits = self.decoder(h_bytes, h_rand, avail)
+					_, rand_ce = lm_loss(rand_logits, mtp_targets, loss_mask=mtp_loss_mask)
 				ouro_term = self.cfg.ouro_aux_weight * rand_ce
 				aux = ouro_term if aux is None else (aux + ouro_term)
 			if want_mtp:
