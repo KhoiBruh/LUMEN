@@ -407,9 +407,9 @@ def main():
 				f"(missing={len(missing)}, unexpected={len(unexpected)})"
 			)
 			if missing:
-				print(f"  newly initialized keys (first 8): {missing[:8]}")
+				print(f"  newly initialized keys (first 8): {sorted(missing)[:8]}")
 			if unexpected:
-				print(f"  ignored checkpoint keys (first 8): {unexpected[:8]}")
+				print(f"  ignored checkpoint keys (first 8): {sorted(unexpected)[:8]}")
 
 	has_pkm = getattr(getattr(model, "core", None), "static_memory", None) is not None
 	policy = resolve_freeze_policy(tc.train_mode, tc.freeze_policy, has_pkm)
