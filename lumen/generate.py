@@ -28,6 +28,11 @@ def next_byte_logits(model, ctx: Tensor) -> Tensor:
 	return model(ctx)[:, L - 1].float()
 
 
+def _normalize_digits(seq: list[int]) -> list[int]:
+	"""Map ASCII digits '0'..'9' (48..57) to '#' (35) to catch structural counting loops."""
+	return [35 if 48 <= b <= 57 else b for b in seq]
+
+
 def _apply_ngram_repetition_penalty(
 	logits: Tensor,
 	history: list[int],
@@ -35,24 +40,69 @@ def _apply_ngram_repetition_penalty(
 	ngram: int = 8,
 	window: int = 512,
 ) -> Tensor:
-	"""Penalize next bytes that would repeat an existing n-gram suffix in recent output."""
-	if penalty <= 1.0 or len(history) < ngram:
+	"""Penalize next bytes that would repeat exact or digit-normalized n-grams in recent output.
+
+	Uses multi-scale exact matching (ngram and short_ngram=5) plus digit-normalized structural
+	matching (catching counting loops like '1 + 1 = 1\\n2 + 1 = 1\\n3 + 1 = 1'), with progressive
+	multiplicative + additive damping proportional to repeat frequency.
+	"""
+	if penalty <= 1.0 or len(history) < 5:
 		return logits
 	recent = history[-window:] if len(history) > window else history
-	if len(recent) <= ngram:
+	if len(recent) <= 5:
 		return logits
-	suffix = recent[-ngram:]
-	banned: set[int] = set()
-	limit = len(recent) - ngram
-	for i in range(limit):
-		if recent[i : i + ngram] == suffix:
-			banned.add(recent[i + ngram])
-	if not banned:
+
+	counts: dict[int, float] = {}
+
+	# 1. Exact long n-gram match (default 8 bytes)
+	if len(recent) > ngram:
+		suffix = recent[-ngram:]
+		limit = len(recent) - ngram
+		for i in range(limit):
+			if recent[i : i + ngram] == suffix:
+				b = recent[i + ngram]
+				counts[b] = counts.get(b, 0.0) + 1.0
+
+	# 2. Exact short n-gram match (5 bytes) — triggers once a short motif has already appeared >= 2 times
+	short_n = min(5, ngram)
+	if len(recent) > short_n * 2:
+		s_suf = recent[-short_n:]
+		s_hits: dict[int, int] = {}
+		limit = len(recent) - short_n
+		for i in range(limit):
+			if recent[i : i + short_n] == s_suf:
+				b = recent[i + short_n]
+				s_hits[b] = s_hits.get(b, 0) + 1
+		for b, c in s_hits.items():
+			if c >= 2:
+				counts[b] = counts.get(b, 0.0) + 0.75 * c
+
+	# 3. Digit-normalized structural loop match (catches '1 + 1 = 1\n2 + 1 = 1\n...' & '1. X\n2. X\n...')
+	struct_n = 7
+	if len(recent) > struct_n * 2:
+		norm = _normalize_digits(recent)
+		n_suf = norm[-struct_n:]
+		n_hits: dict[int, int] = {}
+		limit = len(norm) - struct_n
+		for i in range(limit):
+			if norm[i : i + struct_n] == n_suf:
+				b_raw = recent[i + struct_n]
+				n_hits[b_raw] = n_hits.get(b_raw, 0) + 1
+		for b, c in n_hits.items():
+			if c >= 2:
+				counts[b] = counts.get(b, 0.0) + 1.0 * c
+
+	if not counts:
 		return logits
+
 	logits = logits.clone()
-	for b in banned:
+	base_delta = max(penalty - 1.0, 0.0)
+	for b, c in counts.items():
+		eff_pen = penalty * (1.0 + 0.25 * min(c - 1.0, 6.0))
+		add_pen = base_delta * min(c, 8.0) * 1.5
 		val = logits[:, b]
-		logits[:, b] = torch.where(val > 0, val / penalty, val * penalty)
+		scaled = torch.where(val > 0, val / eff_pen, val * eff_pen)
+		logits[:, b] = scaled - add_pen
 	return logits
 
 
