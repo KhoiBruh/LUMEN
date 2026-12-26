@@ -14,12 +14,33 @@ ADAMW_KEYWORDS = (
 )
 
 
+_NS_DTYPE_CACHE: dict[torch.device, torch.dtype] = {}
+
+
+def _ns_dtype(device: torch.device) -> torch.dtype:
+	"""Choose fast, numerically safe Newton-Schulz dtype for this device.
+
+	Ampere+ CUDA GPUs (SM >= 8.0) use native BF16 Tensor Cores; older GPUs (T4/V100)
+	and CPUs fall back to FP32 to avoid slow BF16 emulation (FP16 overflows NS5).
+	"""
+	dt = _NS_DTYPE_CACHE.get(device)
+	if dt is not None:
+		return dt
+	if device.type == "cuda":
+		major, _ = torch.cuda.get_device_capability(device)
+		dt = torch.bfloat16 if major >= 8 else torch.float32
+	else:
+		dt = torch.float32
+	_NS_DTYPE_CACHE[device] = dt
+	return dt
+
+
 @torch.no_grad()
 def zeropower_via_newtonschulz5(G: Tensor, steps: int = 5) -> Tensor:
 	"""Orthogonalize G with a quintic Newton-Schulz iteration (Keller Jordan)."""
 	assert G.ndim == 2
 	a, b, c = 3.4445, -4.7750, 2.0315
-	X = G.bfloat16()
+	X = G.to(_ns_dtype(G.device))
 	transposed = X.size(0) > X.size(1)
 	if transposed:
 		X = X.T
@@ -40,7 +61,7 @@ def zeropower_via_newtonschulz5(G: Tensor, steps: int = 5) -> Tensor:
 def _zeropower_batched(Gs, steps: int = 5):
 	"""Same NS5 as zeropower_via_newtonschulz5, batched over same-shape matrices (one bmm)."""
 	a, b, c = 3.4445, -4.7750, 2.0315
-	X = torch.stack(Gs).bfloat16()
+	X = torch.stack(Gs).to(_ns_dtype(Gs[0].device))
 	transposed = X.size(1) > X.size(2)
 	if transposed:
 		X = X.transpose(1, 2)
@@ -90,6 +111,9 @@ class Muon(Optimizer):
 				params.append(p)
 				grads.append(p.grad)
 				bufs.append(state["buf"])
+
+			if not params:
+				continue
 
 			torch._foreach_lerp_(bufs, grads, 1 - group["momentum"])
 			eff = grads

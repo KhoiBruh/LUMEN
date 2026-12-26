@@ -216,17 +216,18 @@ class ContextMemory(Module):
 
 		# Exact identity: decay_read[i, m] = exp(g[i-1]-g[m]) for m<i == row i-1 of (decay_wy + I).
 		decay_read = padding((decay_wy + eye)[..., :-1, :], (0, 0, 1, 0))
-		qk_decay = torch.matmul(q, k.transpose(-1, -2)) * decay_read  # [B, M, H, Lc, Lc]
 		g_last = g[..., -1:]
 		exp_g_last = exp_g[..., -1:].unsqueeze(-1)  # [B, M, H, 1, 1]
 		k_end = k * torch.exp((g_last - g).clamp(max=0.0)).unsqueeze(-1)  # [B, M, H, Lc, dh]
 
-		outs = []
+		# Keep recurrent state update strictly in FP32 for long-horizon stability;
+		# batch all M chunk readouts outside the loop in z.dtype (BF16/FP16 on CUDA, FP32 on CPU).
+		s_prevs = []
+		u_effs = []
 		for j in range(M):
+			s_prevs.append(state)
 			u_eff = u_wy[:, j] - torch.matmul(w_wy[:, j], state)
-			y_inter = exp_g_prev[:, j] * torch.matmul(q[:, j], state)
-			y_intra = torch.matmul(qk_decay[:, j], u_eff)
-			outs.append(y_inter + y_intra)
+			u_effs.append(u_eff)
 			state = state * exp_g_last[:, j] + torch.matmul(k_end[:, j].transpose(-1, -2), u_eff)
 
 		if self.collect_stats and not compiler.is_compiling():
@@ -238,7 +239,19 @@ class ContextMemory(Module):
 					gate_rms=float(self.gated.gate.detach().float().pow(2).mean().sqrt()),
 				)
 
-		y = torch.stack(outs, dim=1).permute(0, 1, 3, 2, 4).reshape(B, C_pad, D)[:, :C].to(z.dtype)
+		read_dtype = (
+			torch.get_autocast_dtype(z.device.type)
+			if torch.is_autocast_enabled(z.device.type)
+			else z.dtype
+		)
+		q_c = q.to(read_dtype)
+		k_c = k.to(read_dtype)
+		s_prev = torch.stack(s_prevs, dim=1).to(read_dtype)
+		u_eff_all = torch.stack(u_effs, dim=1).to(read_dtype)
+		qk_decay = torch.matmul(q_c, k_c.transpose(-1, -2)) * decay_read.to(read_dtype)  # [B, M, H, Lc, Lc]
+		y_inter = exp_g_prev.to(read_dtype) * torch.matmul(q_c, s_prev)
+		y_intra = torch.matmul(qk_decay, u_eff_all)
+		y = (y_inter + y_intra).permute(0, 1, 3, 2, 4).reshape(B, C_pad, D)[:, :C]
 		return self.gated(z, self.w_o(y)), state
 
 	def forward(self, z: Tensor) -> Tensor:

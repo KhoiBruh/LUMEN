@@ -563,9 +563,14 @@ class FastWeightCrossRead(Module):
 
 	def forward(self, h: Tensor, ctx: Tensor, avail: Tensor) -> Tensor:
 		B, T, D = h.shape
+		read_dtype = (
+			torch.get_autocast_dtype(h.device.type)
+			if torch.is_autocast_enabled(h.device.type)
+			else h.dtype
+		)
 		q = F.normalize(self.w_q(self.norm_q(h)).view(B, T, self.h, self.dh).transpose(1, 2).float(), p=2, dim=-1, eps=1e-6)
 		s_prev, k_chunks, u_eff, g, _, Lc = self._prepare_chunks(ctx)
-		y = self._read_from_chunks(q, s_prev, k_chunks, u_eff, g, avail, Lc, h.dtype)
+		y = self._read_from_chunks(q, s_prev, k_chunks, u_eff, g, avail, Lc, read_dtype)
 		out = self.w_o(y.transpose(1, 2).reshape(B, T, D))
 		return self.gated(h, out)
 
