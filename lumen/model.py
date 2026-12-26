@@ -743,30 +743,63 @@ def build_model(cfg: ModelConfig) -> Module:
 	raise ValueError(f"unknown model_type {cfg.model_type}")
 
 
-def lm_loss(logits, targets, z_loss: float = 0.0, loss_mask: Tensor | None = None):
-	"""Returns (total_loss, ce_nats). BPB = ce / ln 2.
+def lm_loss(
+	logits,
+	targets,
+	z_loss: float = 0.0,
+	loss_mask: Tensor | None = None,
+	selective_bpb_floor: float = 0.0,
+	selective_bpb_ceil: float = 0.0,
+	selective_min_weight: float = 0.05,
+):
+	"""Returns (total_loss, raw_ce_nats). BPB = raw_ce / ln 2.
 
-	If loss_mask [B, T] (0/1 bool or float) is given, computes CE and z-loss only on masked positions.
+	- If loss_mask [B, T] (0/1 bool or float) is given, computes CE and z-loss only on masked positions.
+	- If selective_bpb_floor > 0, applies a detached surprisal gate (RHO-1 / focal continual learning)
+	  that damps gradients on already-mastered bytes (bpb < floor) down to selective_min_weight while
+	  focusing full gradient on unmastered / misunderstood bytes, and still returns unweighted raw_ce
+	  for comparable train_bpb logging.
 	"""
 	logits = logits.float()
-	if loss_mask is None:
+	use_sel = selective_bpb_floor > 0.0 or selective_bpb_ceil > 0.0
+	if loss_mask is None and not use_sel:
 		ce = cross_entropy(logits.reshape(-1, logits.shape[-1]), targets.reshape(-1).long())
 		total = ce
 		if z_loss:
 			total = total + z_loss * torch.logsumexp(logits, -1).pow(2).mean()
 		return total, ce
 
-	mask = loss_mask.float().reshape(-1)
-	denom = mask.sum().clamp_min(1.0)
 	ce_tok = cross_entropy(
 		logits.reshape(-1, logits.shape[-1]), targets.reshape(-1).long(), reduction="none"
 	)
-	ce = (ce_tok * mask).sum() / denom
-	total = ce
+	if loss_mask is None:
+		base_mask = torch.ones_like(ce_tok)
+		base_denom = float(ce_tok.numel())
+	else:
+		base_mask = loss_mask.float().reshape(-1)
+		base_denom = base_mask.sum().clamp_min(1.0)
+
+	raw_ce = (ce_tok * base_mask).sum() / base_denom
+
+	if use_sel:
+		bpb_tok = ce_tok.detach() / math.log(2.0)
+		sel_w = torch.ones_like(bpb_tok)
+		if selective_bpb_floor > 0.0:
+			ramp = max(0.35, 0.5 * selective_bpb_floor)
+			sel_w = ((bpb_tok - selective_bpb_floor) / ramp).clamp(min=selective_min_weight, max=1.0)
+		if selective_bpb_ceil > 0.0:
+			sel_w = torch.where(bpb_tok > selective_bpb_ceil, sel_w * 0.25, sel_w)
+		eff_mask = base_mask * sel_w
+		opt_ce = (ce_tok * eff_mask).sum() / base_denom
+	else:
+		eff_mask = base_mask
+		opt_ce = raw_ce
+
+	total = opt_ce
 	if z_loss:
 		zl_tok = torch.logsumexp(logits, -1).pow(2).reshape(-1)
-		total = total + z_loss * ((zl_tok * mask).sum() / denom)
-	return total, ce
+		total = total + z_loss * ((zl_tok * eff_mask).sum() / base_denom)
+	return total, raw_ce.detach() if use_sel else raw_ce
 
 
 def bpb(ce_nats: float) -> float:

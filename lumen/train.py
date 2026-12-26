@@ -678,11 +678,21 @@ def main():
 							x, return_aux=True,
 							lp_targets_override=lp_t, lp_valid_override=lp_v, sem_targets=sem_t,
 						)
-					loss, ce = lm_loss(logits, y, tc.z_loss, loss_mask=mask)
+					loss, ce = lm_loss(
+						logits, y, tc.z_loss, loss_mask=mask,
+						selective_bpb_floor=tc.selective_bpb_floor,
+						selective_bpb_ceil=tc.selective_bpb_ceil,
+						selective_min_weight=tc.selective_min_weight,
+					)
 					if aux is not None:
 						loss = loss + aux
 				else:
-					loss, ce = lm_loss(fwd(x), y, tc.z_loss, loss_mask=mask)
+					loss, ce = lm_loss(
+						fwd(x), y, tc.z_loss, loss_mask=mask,
+						selective_bpb_floor=tc.selective_bpb_floor,
+						selective_bpb_ceil=tc.selective_bpb_ceil,
+						selective_min_weight=tc.selective_min_weight,
+					)
 			scaled_loss = scaler.scale(loss / tc.grad_accum)
 			scaled_loss.backward()
 

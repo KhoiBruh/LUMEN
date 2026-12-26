@@ -136,6 +136,9 @@ class TrainConfig:
 	weight_decay: float = 0.0
 	grad_clip: float = 1.0
 	z_loss: float = 1e-4
+	selective_bpb_floor: float = 0.0  # >0: damp gradients on already-mastered bytes (bpb < floor) for selective continual learning
+	selective_bpb_ceil: float = 0.0  # >0: gently damp extreme noise outlier bytes (bpb > ceil)
+	selective_min_weight: float = 0.05  # residual anchor weight on already-known bytes when selective_bpb_floor > 0
 	grad_ckpt: bool = False
 	freeze_policy: str = "auto"  # "auto" | "none" | "kfill" | "kfill_with_head" | "sft_freeze_pkm" | "jepa_core"
 	init_from: str = ""  # optional safetensors checkpoint to initialize weights from

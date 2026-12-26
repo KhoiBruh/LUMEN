@@ -11,7 +11,8 @@ from lumen.chat import ChatSession, _ThinkStreamFilter
 from lumen.chat_format import encode_conversation
 from lumen.config import ModelConfig, load_config
 from lumen.generate import _apply_ngram_repetition_penalty
-from lumen.model import build_model
+from lumen.knowledge_probe import analyze_static_memory_weights, eval_canary_facts, eval_domain_mastery
+from lumen.model import build_model, lm_loss
 from lumen.prepare_hybrid_data import (
 	gen_basic_arithmetic,
 	gen_counterfactual_grounding,
@@ -125,3 +126,51 @@ def test_hybrid_configs_and_synthetic_data_valid():
 		for r in rows:
 			data_b, mask_b = encode_conversation(r["messages"])
 			assert len(data_b) == len(mask_b) and sum(mask_b) > 0
+
+
+def test_selective_surprisal_gated_loss():
+	"""Already-mastered bytes (bpb < floor) should get strongly damped grad vs unmastered bytes."""
+	logits = torch.zeros(1, 2, 256, requires_grad=True)
+	with torch.no_grad():
+		# Byte 0: mastered (target 10 has logit +12 -> prob ~0.9999 -> bpb ~0.002)
+		logits[0, 0, 10] = 12.0
+		# Byte 1: unmastered (uniform -> bpb = 8.0)
+	targets = torch.tensor([[10, 20]])
+
+	loss_base, ce_base = lm_loss(logits, targets, z_loss=0.0)
+	loss_sel, ce_sel = lm_loss(logits, targets, z_loss=0.0, selective_bpb_floor=0.35, selective_min_weight=0.05)
+
+	# Raw CE returned for logging must stay identical
+	assert torch.allclose(ce_base.detach(), ce_sel.detach(), atol=1e-5)
+	# Selective loss must be strictly smaller than full unweighted loss (damped mastered pos + ceil)
+	assert float(loss_sel.item()) <= float(loss_base.item())
+
+	# Compare gradient ratio on mastered position 0 with vs without selective gating
+	logits_a = logits.detach().clone().requires_grad_(True)
+	lm_loss(logits_a, targets, z_loss=0.0)[0].backward()
+	g0_full = logits_a.grad[0, 0].abs().sum().item()
+
+	logits_b = logits.detach().clone().requires_grad_(True)
+	lm_loss(logits_b, targets, z_loss=0.0, selective_bpb_floor=0.35, selective_min_weight=0.05)[0].backward()
+	g0_sel = logits_b.grad[0, 0].abs().sum().item()
+	assert g0_sel < 0.08 * g0_full
+
+
+def test_knowledge_probe_smoke(tmp_path):
+	"""Knowledge saturation probe must analyze Engram weights, domain mastery, and canary facts."""
+	import contextlib
+	m = _tiny_mtp_lumen(with_lp=False)
+	ckpt = tmp_path / "m.safetensors"
+	save_model(m, str(ckpt))
+
+	ws = analyze_static_memory_weights(ckpt, ckpt)
+	assert ws["present"] is True
+	assert ws["theoretical_ceiling_mbits"] > 0
+	assert ws["delta_touched_pct"] == 0.0
+
+	dom = eval_domain_mastery(m, "cpu", contextlib.nullcontext)
+	assert dom["overall"]["n"] > 20
+	assert "computing" in dom["by_domain"] and "grounding" in dom["by_domain"]
+
+	can = eval_canary_facts(m, "cpu", contextlib.nullcontext, n=16)
+	assert can["n"] == 16 and can["total_entropy_bits"] > 0
