@@ -44,6 +44,7 @@ REFUSAL_MARKERS = [
 	"unknown", "impossible to know", "hasn't happened", "has not happened",
 	"future", "not specified", "doesn't say", "does not say", "cannot tell",
 	"can't tell", "does not mention", "doesn't mention", "not stated",
+	"does not state", "haven't mentioned", "can't be known", "cannot be known",
 ]
 
 
