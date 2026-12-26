@@ -1,0 +1,76 @@
+# LUMEN 50M Core-Heavy Active + 80M Engram — Stage 2: Ultra-Fast Frozen-Core Knowledge-Fill (L4 24GB)
+# Freezes 100% of ByteEncoder and 100% of LoopedCore (all 24 effective layers!) under torch.no_grad()
+# via kfill_with_head. Pumps 328 MB of Simple-Wikipedia + Wikipedia + Cosmopedia directly into 80M Engram.
+[model]
+d_lang = 384
+n_heads_lang = 6
+enc_layers = 2
+dec_layers = 3
+local_window = 256
+patcher = "space"
+max_patch_size = 12
+entropy_max_concepts = 512
+dec_multi_slot_layer = 1
+dec_fast_mem_layer = 2
+dec_fast_mem_heads = 6
+dec_fast_mem_chunk = 256
+dec_global_layer = 2
+mtp_steps = 5
+mtp_loss_weight = 0.0
+use_flex_attention = true
+d_core = 768
+n_heads_core = 12
+core_layers = 4
+ffn_mult = 3.0
+n_loops = 6
+active_loops = 6
+core_loop_film = true
+use_static_memory = true
+static_memory_type = "engram"
+engram_max_ngram_size = 3
+engram_heads = 8
+engram_head_dim = 32
+engram_vocab_size = 156000
+memory_gate_init = 0.05
+bypass_static_memory = false
+bypass_context_memory = false
+bypass_fast_mem = false
+bypass_router = false
+use_context_memory = true
+context_heads = 6
+use_router = true
+router_target_depth = 3.5
+ouro_aux_batch_frac = 0.5
+use_semantic_predictor = true
+sem_dim = 384
+sem_span_bytes = 128
+sem_loss_weight = 0.0
+sem_temp = 0.07
+sem_hidden_mult = 1.5
+max_seq_len = 4096
+
+[train]
+train_mode = "knowledge_fill"
+freeze_policy = "kfill_with_head"
+dataset = "simple-wikipedia:0.50,wikipedia:0.35,cosmopedia:0.15"
+train_bytes = 500_000_000
+val_bytes = 4_000_000
+seq_len = 2048
+batch_size = 32
+grad_accum = 1
+steps = 5000
+warmup = 150
+learn_rate = 8.0e-4
+pkm_lr_mult = 8.0
+pkm_key_lr_mult = 2.5
+weight_decay = 0.0
+lr_schedule = "wsd"
+cooldown_ratio = 0.25
+dtype = "bf16"
+compile = true
+eval_every = 1000
+eval_batches = 40
+save_every = 2500
+log_every = 50
+init_from = "runs/lumen_50m_chat_1b/model.safetensors"
+out_dir = "runs/lumen_50m_chat_2_kfill"
