@@ -98,6 +98,7 @@ class LoopedCore(Module):
 		assert self.lp_hook_loop >= -1, f"lp_hook_loop={self.lp_hook_loop} must be >= -1"
 		self.active_loops = cfg.active_loops if getattr(cfg, "active_loops", 0) > 0 else cfg.n_loops
 		assert 1 <= self.active_loops <= cfg.n_loops, f"active_loops={self.active_loops} not in [1, {cfg.n_loops}]"
+		self.bypass_static_memory = bool(getattr(cfg, "bypass_static_memory", False))
 		self.bypass_context_memory = bool(getattr(cfg, "bypass_context_memory", False))
 		self.bypass_router = bool(getattr(cfg, "bypass_router", False))
 		self.core_window = cfg.core_window
@@ -157,7 +158,7 @@ class LoopedCore(Module):
 			if (0 < self.core_window < h0.shape[1]) else None
 		)
 		rt = None if self.bypass_router else self.router
-		sm = self.static_memory
+		sm = None if self.bypass_static_memory else self.static_memory
 		cm = None if self.bypass_context_memory else self.context_memory
 		lp = self.latent_predictor
 		eff_lp = self._eff_lp_loop()
@@ -474,7 +475,7 @@ class LoopedCore(Module):
 
 		h = h0
 		rt = None if self.bypass_router else self.router
-		sm = self.static_memory
+		sm = None if self.bypass_static_memory else self.static_memory
 		cm = None if self.bypass_context_memory else self.context_memory
 		lp = self.latent_predictor
 		eff_lp = self._eff_lp_loop()

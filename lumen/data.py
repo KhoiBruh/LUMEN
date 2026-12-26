@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import os
+import queue
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -13,17 +15,113 @@ from .chat_format import encode_conversation
 DOC_SEP = b"\x00"
 
 
-def _to_device(arr: np.ndarray, device, dtype: torch.dtype) -> torch.Tensor:
+class _PinnedRing:
+	"""Small ring of reusable pinned uint8 CPU buffers to avoid per-step cudaHostAlloc."""
+
+	def __init__(self, slots: int = 4):
+		self._slots = slots
+		self._lock = threading.Lock()
+		self._rings: dict[tuple[int, ...], tuple[list[torch.Tensor], int]] = {}
+
+	def copy_pinned(self, arr: np.ndarray) -> torch.Tensor:
+		shape = tuple(arr.shape)
+		with self._lock:
+			entry = self._rings.get(shape)
+			if entry is None:
+				if len(self._rings) >= 8:
+					self._rings.clear()
+				bufs = [torch.empty(shape, dtype=torch.uint8, pin_memory=True) for _ in range(self._slots)]
+				idx = 0
+			else:
+				bufs, idx = entry
+			buf = bufs[idx]
+			self._rings[shape] = (bufs, (idx + 1) % self._slots)
+		buf.numpy()[...] = arr
+		return buf
+
+
+_PINNED_RING = _PinnedRing()
+
+
+def _stage_host(arr: np.ndarray, pin: bool) -> torch.Tensor:
+	if pin and arr.dtype == np.uint8:
+		return _PINNED_RING.copy_pinned(arr)
 	t = torch.from_numpy(arr)
-	if torch.device(device).type == "cuda":
-		t = t.pin_memory()
-	return t.to(device, non_blocking=True).to(dtype)
+	return t.pin_memory() if pin else t
+
+
+def _to_device(arr: np.ndarray, device, dtype: torch.dtype) -> torch.Tensor:
+	is_cuda = torch.device(device).type == "cuda"
+	t = _stage_host(arr, pin=is_cuda)
+	return t.to(device, non_blocking=is_cuda).to(dtype)
+
+
+class PrefetchSampler:
+	"""Background CPU sampler that overlaps memmap slicing + pinned staging with GPU compute.
+
+	Preserves exact deterministic batch order and keeps all CUDA transfers on the caller thread
+	so stream ordering and torch.compile remain 100% safe across all GPU/CPU backends.
+	"""
+
+	def __init__(self, sampler, pin_memory: bool = False, prefetch: int = 2):
+		self.sampler = sampler
+		self.pin_memory = pin_memory
+		self._q: queue.Queue = queue.Queue(maxsize=max(1, prefetch))
+		self._stop = threading.Event()
+		self._err: BaseException | None = None
+		self._thread = threading.Thread(target=self._worker, daemon=True)
+		self._thread.start()
+
+	def _worker(self) -> None:
+		try:
+			while not self._stop.is_set():
+				raw = self.sampler.sample_arrays()
+				staged = tuple(_stage_host(a, pin=self.pin_memory) for a in raw)
+				while not self._stop.is_set():
+					try:
+						self._q.put(staged, timeout=0.1)
+						break
+					except queue.Full:
+						continue
+		except BaseException as e:
+			self._err = e
+			try:
+				self._q.put(None, timeout=0.1)
+			except queue.Full:
+				pass
+
+	def batch(self, device):
+		item = self._q.get()
+		if item is None:
+			if self._err is not None:
+				raise self._err
+			raise RuntimeError("PrefetchSampler stopped")
+		is_cuda = torch.device(device).type == "cuda"
+		if len(item) == 1:
+			t = item[0].to(device, non_blocking=is_cuda).to(torch.long)
+			return t[:, :-1], t[:, 1:]
+		t = item[0].to(device, non_blocking=is_cuda).to(torch.long)
+		if item[1].ndim == 3:
+			s = item[1].to(device, non_blocking=is_cuda)
+			return t[:, :-1], t[:, 1:], s
+		m = item[1].to(device, non_blocking=is_cuda).to(torch.bool)
+		return t[:, :-1], t[:, 1:], m[:, 1:]
+
+	def close(self) -> None:
+		self._stop.set()
+		try:
+			while True:
+				self._q.get_nowait()
+		except queue.Empty:
+			pass
+		self._thread.join(timeout=1.0)
 
 DATASETS = {
 	"tinystories": dict(path="roneneldan/TinyStories", name=None, field="text"),
 	"fineweb-edu": dict(path="HuggingFaceFW/fineweb-edu", name="sample-10BT", field="text"),
 	"python-code": dict(path="Nan-Do/code-search-net-python", name=None, field="code"),
 	"wikipedia": dict(path="wikimedia/wikipedia", name="20231101.en", field="text"),
+	"simple-wikipedia": dict(path="wikimedia/wikipedia", name="20231101.simple", field="text"),
 	"cosmopedia": dict(path="HuggingFaceTB/cosmopedia-100k", name=None, field="text"),
 }
 
@@ -34,6 +132,14 @@ SFT_DATASETS = {
 	),
 	"smoltalk-everyday": dict(
 		path="HuggingFaceTB/smoltalk", name="everyday-conversations",
+		split="train", val_split="test", messages_field="messages",
+	),
+	"smoltalk-openhermes": dict(
+		path="HuggingFaceTB/smoltalk", name="openhermes-100k",
+		split="train", val_split="test", messages_field="messages",
+	),
+	"smoltalk-systemchats": dict(
+		path="HuggingFaceTB/smoltalk", name="systemchats-30k",
 		split="train", val_split="test", messages_field="messages",
 	),
 	"ultrachat": dict(
@@ -216,6 +322,46 @@ def prepare_sft(
 	return train_bin, train_mask, val_bin, val_mask
 
 
+class SemanticByteSampler:
+	"""Span-aligned byte windows + precomputed fp16 sentence-level semantic targets [B, K, sem_dim]."""
+
+	def __init__(
+		self,
+		bin_path: Path,
+		sem_path: Path,
+		seq_len: int,
+		batch_size: int,
+		span_bytes: int = 128,
+		sem_dim: int = 384,
+		seed: int = 0,
+	):
+		assert seq_len % span_bytes == 0, f"seq_len={seq_len} must be divisible by span_bytes={span_bytes}"
+		self.data = np.memmap(bin_path, np.uint8, "r")
+		self.sem = np.memmap(sem_path, np.float16, "r").reshape(-1, sem_dim)
+		self.seq_len, self.batch_size = seq_len, batch_size
+		self.span_bytes = span_bytes
+		self.n_spans = seq_len // span_bytes
+		self.rng = np.random.default_rng(seed)
+		self.max_start_blk = min(self.sem.shape[0], (len(self.data) - 1) // span_bytes) - self.n_spans - 1
+		if self.max_start_blk <= 0:
+			raise ValueError(f"{bin_path} / {sem_path} too small for seq_len={seq_len}")
+
+	def sample_arrays(self) -> tuple[np.ndarray, np.ndarray]:
+		L = self.seq_len + 1
+		K = self.n_spans
+		S = self.span_bytes
+		blk = self.rng.integers(0, self.max_start_blk, size=self.batch_size)
+		arr = np.stack([self.data[b * S : b * S + L] for b in blk])
+		sem = np.stack([self.sem[b : b + K] for b in blk])
+		return arr, sem
+
+	def batch(self, device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+		arr, sem = self.sample_arrays()
+		t = _to_device(arr, device, torch.long)
+		s = _to_device(sem, device, torch.float16)
+		return t[:, :-1], t[:, 1:], s
+
+
 class ByteSampler:
 	"""Random contiguous windows of seq_len+1 bytes (input + shifted target)."""
 
@@ -232,10 +378,13 @@ class ByteSampler:
 		i = int(self.rng.integers(0, len(self.data) - L))
 		return self.data[i : i + L]
 
-	def batch(self, device) -> tuple[torch.Tensor, torch.Tensor]:
+	def sample_arrays(self) -> tuple[np.ndarray]:
 		L = self.seq_len + 1
 		idx = self.rng.integers(0, len(self.data) - L, size=self.batch_size)
-		arr = np.stack([self.data[i : i + L] for i in idx])
+		return (np.stack([self.data[i : i + L] for i in idx]),)
+
+	def batch(self, device) -> tuple[torch.Tensor, torch.Tensor]:
+		(arr,) = self.sample_arrays()
 		t = _to_device(arr, device, torch.long)
 		return t[:, :-1], t[:, 1:]
 
@@ -251,9 +400,12 @@ class MixedByteSampler:
 		self.batch_size = batch_size
 		self.rng = np.random.default_rng(seed)
 
-	def batch(self, device) -> tuple[torch.Tensor, torch.Tensor]:
+	def sample_arrays(self) -> tuple[np.ndarray]:
 		choices = self.rng.choice(len(self.samplers), size=self.batch_size, p=self.probs)
-		arr = np.stack([self.samplers[c].sample_one() for c in choices])
+		return (np.stack([self.samplers[c].sample_one() for c in choices]),)
+
+	def batch(self, device) -> tuple[torch.Tensor, torch.Tensor]:
+		(arr,) = self.sample_arrays()
 		t = _to_device(arr, device, torch.long)
 		return t[:, :-1], t[:, 1:]
 
@@ -283,14 +435,16 @@ class SFTByteSampler:
 		i = int(self.rng.integers(0, max_start))
 		return self.data[i : i + L], self.mask[i : i + L]
 
-	def batch(self, device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+	def sample_arrays(self) -> tuple[np.ndarray, np.ndarray]:
 		xs, ms = [], []
 		for _ in range(self.batch_size):
 			d_arr, m_arr = self.sample_one()
 			xs.append(d_arr)
 			ms.append(m_arr)
-		arr = np.stack(xs)
-		m_arr = np.stack(ms)
+		return np.stack(xs), np.stack(ms)
+
+	def batch(self, device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+		arr, m_arr = self.sample_arrays()
 		t = _to_device(arr, device, torch.long)
 		m = _to_device(m_arr, device, torch.bool)
 		return t[:, :-1], t[:, 1:], m[:, 1:]
@@ -307,15 +461,17 @@ class MixedSFTByteSampler:
 		self.batch_size = batch_size
 		self.rng = np.random.default_rng(seed)
 
-	def batch(self, device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+	def sample_arrays(self) -> tuple[np.ndarray, np.ndarray]:
 		choices = self.rng.choice(len(self.samplers), size=self.batch_size, p=self.probs)
 		xs, ms = [], []
 		for c in choices:
 			d_arr, m_arr = self.samplers[c].sample_one()
 			xs.append(d_arr)
 			ms.append(m_arr)
-		arr = np.stack(xs)
-		m_arr = np.stack(ms)
+		return np.stack(xs), np.stack(ms)
+
+	def batch(self, device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+		arr, m_arr = self.sample_arrays()
 		t = _to_device(arr, device, torch.long)
 		m = _to_device(m_arr, device, torch.bool)
 		return t[:, :-1], t[:, 1:], m[:, 1:]

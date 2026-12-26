@@ -70,6 +70,7 @@ class ModelConfig:
 	engram_kernel_size: int = 4  # causal depthwise short-conv kernel size
 	engram_dilation: int = 0  # 0 = engram_max_ngram_size (DeepSeek Engram default)
 	# Fast-pretrain stage bypasses (keep weights in checkpoint for strict=True transfer, skip compute)
+	bypass_static_memory: bool = False
 	bypass_context_memory: bool = False
 	bypass_fast_mem: bool = False
 	bypass_router: bool = False
@@ -95,6 +96,15 @@ class ModelConfig:
 	lp_temp: float = 0.1  # InfoNCE temperature tau
 	lp_decay: float = 0.5  # geometric horizon discount gamma^(m-1) across m=1..M
 	lp_infonce_mode: str = "batch"  # "batch" ([B*C, B*C]) | "sample" ([B, C, C] via bmm, ~32x lower VRAM at 40M)
+	lp_target_mode: str = "raw"  # "raw" (context-free raw_norm byte pool) | "ema" (JEPA EMA target encoder)
+	lp_ema_decay: float = 0.996  # EMA momentum for JEPA target encoder when lp_target_mode="ema"
+	# Anchored Semantic-JEPA head (predicts precomputed sentence-level semantic embeddings, 0% inference overhead)
+	use_semantic_predictor: bool = False
+	sem_dim: int = 384
+	sem_span_bytes: int = 128
+	sem_loss_weight: float = 0.02
+	sem_temp: float = 0.07
+	sem_hidden_mult: float = 1.5
 
 	# Baseline (dense causal byte transformer)
 	d_model: int = 256
@@ -107,7 +117,7 @@ class ModelConfig:
 
 @dataclass
 class TrainConfig:
-	train_mode: str = "pretrain"  # "pretrain" | "knowledge_fill" | "sft"
+	train_mode: str = "pretrain"  # "pretrain" | "knowledge_fill" | "sft" | "jepa_pretrain"
 	dataset: str = "tinystories"  # single name or weighted mix "wikipedia:0.5,fineweb-edu:0.5"
 	data_dir: str = "data"
 	train_bytes: int = 200_000_000
@@ -127,11 +137,12 @@ class TrainConfig:
 	grad_clip: float = 1.0
 	z_loss: float = 1e-4
 	grad_ckpt: bool = False
-	freeze_policy: str = "auto"  # "auto" | "none" | "kfill" | "kfill_with_head" | "sft_freeze_pkm"
+	freeze_policy: str = "auto"  # "auto" | "none" | "kfill" | "kfill_with_head" | "sft_freeze_pkm" | "jepa_core"
 	init_from: str = ""  # optional safetensors checkpoint to initialize weights from
+	init_strict: bool = True  # False allows attaching new submodules (e.g. LatentPredictor) onto a pretrained checkpoint
 	resume: bool = False  # resume from out_dir/trainer_state.pt when present
 	backup_dir: str = ""  # "" = off | "auto" = Google Drive KLM_Workspace/runs if mounted | custom root path
-	dtype: str = "bf16"
+	dtype: str = "bf16"  # "bf16" | "fp16" | "fp32" | "auto" (bf16 on SM>=8, fp16 on older CUDA, fp32 on CPU)
 	eval_every: int = 250
 	eval_batches: int = 20
 	save_every: int = 1000
@@ -139,6 +150,10 @@ class TrainConfig:
 	out_dir: str = "runs/nano"
 	seed: int = 0
 	compile: bool = False
+	compile_mode: str = "default"  # "default" | "max-autotune-no-cudagraphs" | "reduce-overhead" | "max-autotune"
+	sem_train_path: str = ""  # optional fp16 precomputed semantic targets for train (SemanticByteSampler)
+	sem_val_path: str = ""  # optional fp16 precomputed semantic targets for val
+	sem_model: str = "BAAI/bge-small-en-v1.5"  # HF model used to auto-precompute if sem_*_path is missing
 
 
 @dataclass

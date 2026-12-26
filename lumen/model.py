@@ -29,6 +29,7 @@ from .modules.engram import (
 	patch_token_from_bytes
 )
 from .modules.patcher import build_patcher
+from .modules.semantic import SemanticPredictor
 
 
 def _init_weights(module: Module):
@@ -127,6 +128,7 @@ class LumenModel(Module):
 		self.encoder = ByteEncoder(cfg)
 		self.core = LoopedCore(cfg)
 		self.decoder = ByteDecoder(cfg)
+		self.sem_predictor = SemanticPredictor(cfg) if getattr(cfg, "use_semantic_predictor", False) else None
 		self.kfill_no_grad_encoder = False
 		_init_weights(self)
 		init.normal_(self.core.step_emb.weight, std=self.core.step_emb.weight.shape[1] ** -0.5)
@@ -145,6 +147,9 @@ class LumenModel(Module):
 			return name.startswith("patcher.ent_lm.")
 
 		def _apply_bypasses():
+			if self.core.bypass_static_memory and self.core.static_memory is not None:
+				for p in self.core.static_memory.parameters():
+					p.requires_grad_(False)
 			if self.core.bypass_context_memory and self.core.context_memory is not None:
 				for p in self.core.context_memory.parameters():
 					p.requires_grad_(False)
@@ -207,10 +212,21 @@ class LumenModel(Module):
 			_apply_bypasses()
 			return
 
+		if policy == "jepa_core":
+			if self.core.latent_predictor is None and self.sem_predictor is None:
+				raise ValueError("freeze_policy='jepa_core' requires use_latent_predictor=True or use_semantic_predictor=True")
+			for name, p in self.named_parameters():
+				if _is_frozen_ent(name) or name.startswith("decoder."):
+					p.requires_grad_(False)
+				else:
+					p.requires_grad_(True)
+			_apply_bypasses()
+			return
+
 		raise ValueError(f"Unknown freeze_policy {policy!r}")
 
 	def _engram_active(self) -> bool:
-		sm = self.core.static_memory
+		sm = None if self.core.bypass_static_memory else self.core.static_memory
 		return sm is not None and getattr(sm, "requires_tokens", False)
 
 	def _compute_patch_tokens(self, x: Tensor, patch_ids: Tensor) -> Tensor | None:
@@ -228,12 +244,29 @@ class LumenModel(Module):
 			x, patch_ids, C, sm.max_patch_size, lowercase=sm.lowercase
 		)
 
+	@torch.no_grad()
+	def compute_ema_targets(self, x: Tensor, ema_encoder: Module) -> tuple[Tensor, Tensor]:
+		"""JEPA stop-grad EMA target encoder concepts [B, C, d_core] + valid concept mask [B, C]."""
+		patch_ids, _ = self.patcher.patch_ids_and_avail(x)
+		_, targets = ema_encoder(x, self.patcher, patch_ids=patch_ids)
+		B, C, _ = targets.shape
+		if patch_ids.ndim == 1:
+			valid = torch.ones((B, C), device=x.device, dtype=torch.bool)
+		else:
+			last_pid = patch_ids[:, -1]
+			valid = torch.arange(C, device=x.device).unsqueeze(0) <= last_pid.unsqueeze(1)
+		return targets.detach(), valid
+
 	def forward(
 		self, x: Tensor, return_aux: bool = False,
 		mtp_targets: Tensor | None = None,
-		mtp_loss_mask: Tensor | None = None
+		mtp_loss_mask: Tensor | None = None,
+		lp_targets_override: Tensor | None = None,
+		lp_valid_override: Tensor | None = None,
+		sem_targets: Tensor | None = None,
+		jepa_only: bool = False,
 	):
-		"""x [B,T] -> logits [B,T,256] (logits[:, t] predicts x[:, t+1])."""
+		"""x [B,T] -> logits [B,T,256] (or pure JEPA loss tensor when jepa_only=True)."""
 		patch_ids, avail = self.patcher.patch_ids_and_avail(x)
 		tokens = self._compute_patch_tokens(x, patch_ids)
 		if self.kfill_no_grad_encoder and self.training:
@@ -243,6 +276,27 @@ class LumenModel(Module):
 			h0 = h0.detach()
 		else:
 			h_bytes, h0 = self.encoder(x, self.patcher, patch_ids=patch_ids)
+		if jepa_only:
+			lp = self.core.latent_predictor
+			if lp is None or lp.loss_weight <= 0.0:
+				raise ValueError("jepa_only=True requires use_latent_predictor=True and lp_loss_weight > 0")
+			if lp_targets_override is not None and lp_valid_override is not None:
+				lp_targets, lp_valid = lp_targets_override, lp_valid_override
+			else:
+				lp_targets, lp_valid = self.encoder.pool_raw_targets(x, self.patcher, patch_ids, lp.steps)
+			if patch_ids.ndim == 1:
+				lp_tokens = compute_fixed_chunk_tokens(
+					x, self.cfg.patch_size, self.cfg.max_patch_size, lowercase=False
+				)
+			else:
+				lp_tokens = compute_patch_tokens(
+					x, patch_ids, lp_targets.shape[1], self.cfg.max_patch_size, lowercase=False
+				)
+			_, aux = self.core(
+				h0, return_aux=True, tokens=tokens,
+				lp_targets=lp_targets, lp_valid=lp_valid, lp_tokens=lp_tokens,
+			)
+			return aux
 		want_mtp = (
 			mtp_targets is not None
 			and self.decoder.mtp is not None
@@ -257,7 +311,14 @@ class LumenModel(Module):
 			and not self.kfill_no_grad_encoder
 			and self.core.kfill_no_grad_before < self.core.active_loops
 		)
-		if return_aux or want_mtp or want_ouro_aux:
+		want_sem = (
+			sem_targets is not None
+			and self.sem_predictor is not None
+			and self.sem_predictor.loss_weight > 0.0
+			and not self.kfill_no_grad_encoder
+			and self.core.kfill_no_grad_before < self.core.active_loops
+		)
+		if return_aux or want_mtp or want_ouro_aux or want_sem:
 			lp = self.core.latent_predictor
 			lp_targets, lp_valid, lp_tokens = None, None, None
 			if (
@@ -267,7 +328,10 @@ class LumenModel(Module):
 				and not self.kfill_no_grad_encoder
 				and self.core.kfill_no_grad_before < self.core.active_loops
 			):
-				lp_targets, lp_valid = self.encoder.pool_raw_targets(x, self.patcher, patch_ids, lp.steps)
+				if lp_targets_override is not None and lp_valid_override is not None:
+					lp_targets, lp_valid = lp_targets_override, lp_valid_override
+				else:
+					lp_targets, lp_valid = self.encoder.pool_raw_targets(x, self.patcher, patch_ids, lp.steps)
 				if patch_ids.ndim == 1:
 					lp_tokens = compute_fixed_chunk_tokens(
 						x, self.cfg.patch_size, self.cfg.max_patch_size, lowercase=False
@@ -287,6 +351,9 @@ class LumenModel(Module):
 					lp_targets=lp_targets, lp_valid=lp_valid, lp_tokens=lp_tokens,
 				)
 				h_rand = None
+			if want_sem:
+				sem_term = self.sem_predictor.compute_loss(h, patch_ids, sem_targets)
+				aux = sem_term if aux is None else (aux + sem_term)
 			if want_ouro_aux and h_rand is not None:
 				frac = float(getattr(self.cfg, "ouro_aux_batch_frac", 1.0))
 				b_cur = h_bytes.shape[0]
@@ -744,22 +811,24 @@ def flops_per_byte(model: Module) -> float:
 	if isinstance(model, LumenModel):
 		enc = sum(p.numel() for p in model.encoder.parameters())
 		dec = sum(p.numel() for p in model.decoder.parameters())
-		sm = model.core.static_memory
+		sm = None if model.core.bypass_static_memory else model.core.static_memory
 		lp = model.core.latent_predictor
 		lp_params = sum(p.numel() for p in lp.parameters()) if lp is not None else 0
 		lp_active = lp.active_params_estimate() if lp is not None else 0
 		avg_p = max(cfg.patch_size, 1)
+		sm_all = model.core.static_memory
+		sm_all_params = sum(p.numel() for p in sm_all.parameters()) if sm_all is not None else 0
 		if sm is not None and getattr(sm, "is_engram", False):
 			sm_params = sum(p.numel() for p in sm.parameters())
 			sparse_val = sm.embedding.weight.numel()
 			static_dense = sm_params - sparse_val
-			loop_core = sum(p.numel() for p in model.core.parameters()) - sm_params - lp_params
+			loop_core = sum(p.numel() for p in model.core.parameters()) - sm_all_params - lp_params
 			engram_active = sm.active_params_estimate()
 			core = (loop_core * model.core.active_loops + static_dense + engram_active + lp_active) / avg_p
 			return 6 * (enc + dec + core)
 
 		pkm_val = sm.pkm_values.weight.numel() if sm is not None else 0
-		core_dense = sum(p.numel() for p in model.core.parameters()) - pkm_val - lp_params
+		core_dense = sum(p.numel() for p in model.core.parameters()) - (pkm_val if sm is not None else sm_all_params) - lp_params
 		# PKM compute per concept: 2 * n_subkeys * (dh/2) * h + topk * dh * h
 		pkm_active = sm.h * (sm.n * sm.dh + sm.topk * sm.dh) if sm is not None else 0
 		core = (core_dense * model.core.active_loops + pkm_active + lp_active) / avg_p
